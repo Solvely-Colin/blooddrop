@@ -1,0 +1,24 @@
+namespace blooddrop
+
+test "the self-hosted page pairs locally with sync and no operator services" {
+    let page = self_hosted_page()
+    for text in ["const hosted=true;", "fetch('/api/pair'", "const shortcuts=null", "if(sender)show('proTools')",
+        "syncPermission=()=>toolsAllowed", "syncStart", "syncToFolder", "syncToTab", "Receive once",
+        "proPresets", "proNote", "syncSave(", "drop_sync_changed(", "codeFrom(text)", "discovery??false"] {
+        assert page.contains(text)
+    }
+    for text in ["/api/pro", "/api/pickup", "blooddrop.app", "licenseKey", "checkout.stripe.com",
+        "proCall(", "hasPro(", "proShortcuts", "id=\"planDialog\"", "serviceWorker.register", "DROP_IMAGE",
+        "FLOW_BINARY", "DEFAULT_DISCOVERY", "/*MANAGED_INVITE*/", "/*RECHECK_CHANGES*/", "turn:", "turns:"] {
+        assert !page.contains(text)
+    }
+    assert std.text.count(page, "<script>") == 1
+    assert std.text.count(page, "<style>") == 1
+}
+
+test "only an initial admission limit suppresses a pairing close" {
+    let refusal = INVITES.find("if(status===429&&i===0&&(op==='open'||op==='join'))r.created=false;")?
+    assert refusal < INVITES.find("if(status&&status<500")?
+    assert INVITES.contains("if(notify&&r.created")
+    assert std.text.count(INVITES, "r.created=false") == 1
+}

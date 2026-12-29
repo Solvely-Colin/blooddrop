@@ -1,0 +1,20 @@
+namespace blooddrop.web
+
+@export("drop_size")
+pub fn size() -> u32 { std.mem.size_of<blooddrop.flow.Engine>().to_u32() }
+
+@export("drop_init")
+pub fn init(mut state: blooddrop.flow.Engine, offset: u64) {
+    state = blooddrop.flow.Engine.new(16384, true, offset, 0)
+}
+
+@export("drop_ack")
+pub fn ack(mut state: blooddrop.flow.Engine, confirmed: u64, sent: u64) -> u32 {
+    if (try state.feedback(confirmed, sent, 0)) is .Err(_) { return 0 }
+    1
+}
+
+@export("drop_allow")
+pub fn allow(state: blooddrop.flow.Engine, sent: u64, total: u64, buffered: u32) -> u32 {
+    state.browser_allowance(sent, total, buffered.to_u64()).to_u32()
+}

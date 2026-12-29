@@ -1,0 +1,110 @@
+namespace blooddrop
+
+// One ephemeral key pair per invitation. Only the uncompressed public point
+// belongs in the room. The ticket stays on the two devices.
+priv linear struct PairKeys {
+    priv point: str
+    priv secret: tls.Secret32
+}
+
+pub fn PairKeys.wipe(move keys: PairKeys) {
+    keys.secret.zeroize()
+    let PairKeys { secret, point: _ } = keys
+    secret.wipe()
+}
+
+priv fn inbox_keys() -> PairKeys needs { std.sys.Random } fails { Failure, std.os.Errno } {
+    loop {
+        let bytes = std.sys.Random.bytes(32)?
+        defer bytes.zeroize()
+        if bytes.len() != 32 { fail .Rejected }
+        let scalar = [0u8; 32]
+        defer std.mem.volatile_zero(mut scalar)
+        let _ = std.slice.copy_bytes(mut scalar, bytes.view_of())
+        if !tls.p256_scalar_valid(scalar) { continue }
+        let public = [0u8; 65]
+        tls.p256_public_into(scalar, mut public)
+        return PairKeys { point: std.enc.hex_str(public), secret: tls.Secret32.from_array(scalar) }
+    }
+}
+
+@derive(Copy)
+priv enum PairRole {
+    Offer
+    Answer
+    Device
+}
+
+// Match invite.blood's Web Crypto transcript exactly. HKDF receives the
+// raw ECDH output, a UTF-8 salt and the sorted, lowercase public points.
+priv fn pair_key(keys: PairKeys, peer: str, ticket: str, role: PairRole, mut out: [u8; 32]) fails { Failure } {
+    if !digest_text(ticket) || peer.len() != 130 || !peer.starts_with("04") || peer == keys.point {
+        fail .Rejected
+    }
+    let raw = [0u8; 65]
+    let _ = std.enc.hex_decode(peer, mut raw) ?? fail Failure.Rejected
+    if std.enc.hex_str(raw) != peer { fail .Rejected }
+    let scalar = keys.secret.expose()
+    defer std.mem.volatile_zero(mut scalar)
+    let shared = tls.p256_shared(scalar, raw) ?? fail Failure.Rejected
+    defer { shared.zeroize(); shared.wipe() }
+    let x = shared.expose()
+    defer std.mem.volatile_zero(mut x)
+    let salt = "blooddrop/inbox/v1/$ticket"
+    defer std.text.zeroize(mut salt)
+    let prk = [0u8; 32]
+    defer std.mem.volatile_zero(mut prk)
+    std.crypto.hkdf_sha256_extract_into(salt, x, mut prk)
+    let context = if std.text.cmp(keys.point, peer) is .Less {
+        "${keys.point}/$peer"
+    } else {
+        "$peer/${keys.point}"
+    }
+    let use = match role {
+        .Offer => "offer",
+        .Answer => "answer",
+        .Device => "device",
+    }
+    std.crypto.hkdf_sha256_expand_into(prk, "blooddrop/v1/$context/$use", mut out) ?? fail Failure.Rejected
+}
+
+priv fn inbox_device_key(keys: PairKeys, peer_point: str, ticket: str) -> str fails { Failure } {
+    let key = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    pair_key(keys, peer_point, ticket, .Device, mut key)?
+    std.enc.hex_32(key)
+}
+
+priv const MIN_ENVELOPE: u64 = 40
+priv const MAX_ENVELOPE: u64 = 15000
+
+priv fn inbox_unseal(keys: PairKeys, peer_point: str, ticket: str, value: str) -> str fails { Failure } {
+    if value.len() < MIN_ENVELOPE || value.len() > MAX_ENVELOPE { fail .Rejected }
+    let bytes = std.enc.base64_decode_vec(value, .UrlNoPad) ?? fail Failure.Rejected
+    let iv = std.crypto.AEAD_NONCE_LEN
+    if bytes.len() < iv + std.crypto.AEAD_TAG_LEN { fail .Rejected }
+    let key = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    pair_key(keys, peer_point, ticket, .Offer, mut key)?
+    let plain = std.bytes.Bytes.new()
+    defer plain.zeroize()
+    let wire = bytes.view_of()
+    std.crypto.aes_gcm_open(key, wire[0..iv], b"", wire[iv..wire.len()], mut plain) ?? fail Failure.Rejected
+    std.text.from_utf8_slice(plain.view_of()) ?? fail Failure.Rejected
+}
+
+priv fn inbox_seal(keys: PairKeys, peer_point: str, ticket: str, text: str) -> str
+    needs { std.sys.Random } fails { Failure, std.os.Errno } {
+    if text.len() > MAX_ENVELOPE { fail .Rejected }
+    let size = std.crypto.AEAD_NONCE_LEN + text.len() + std.crypto.AEAD_TAG_LEN
+    let encoded = std.enc.base64_encoded_len(size, .UrlNoPad)
+    if encoded < MIN_ENVELOPE || encoded > MAX_ENVELOPE { fail .Rejected }
+    let key = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    pair_key(keys, peer_point, ticket, .Answer, mut key)?
+    let iv = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN)?
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    bytes.push_bytes(iv.view_of())
+    std.crypto.aes_gcm_seal(key, iv.view_of(), b"", text, mut bytes) ?? fail Failure.Rejected
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}

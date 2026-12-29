@@ -1,0 +1,173 @@
+namespace sctp
+
+/// Active open. The caller supplies a fresh unpredictable tag and initial TSN.
+pub struct Connect {
+    priv crossed: Option<Config> = .None
+    priv challenge: Vec<u8>
+    priv expires: u64 = 0
+    priv offered: Features
+    priv local: Endpoint
+    priv port: u16
+    priv mtu: u64
+    priv slots: u64
+    priv ipv6: bool
+    priv negotiated: Option<Config>
+    priv packet: Vec<u8>
+    priv now: u64
+    priv due: u64
+    priv attempts: u64
+    priv done: bool
+}
+
+pub fn Connect.new(local: Endpoint, peer_port: u16, mtu: u64, slots: u64, ipv6: bool) -> Connect fails { Error } {
+    validate(local, peer_port, mtu, slots)?
+    let window = slots * (mtu - 28)
+    if window < 1500 { fail .InvalidConfig }
+    let packet = Vec.with_capacity<u8>(mtu)
+    header(mut packet, local.port, peer_port, 0)
+    packet.push(1)
+    packet.push(0)
+    packet.push_u16_be(20)
+    packet.push_u32_be(local.tag)
+    packet.push_u32_be(window.to_u32())
+    packet.push_u16_be(1)
+    packet.push_u16_be(1)
+    packet.push_u32_be(local.initial_tsn)
+    seal(mut packet)
+    Connect {
+        challenge: [], offered: Features {}, local: local, port: peer_port, mtu: mtu, slots: slots, ipv6: ipv6,
+        negotiated: .None, packet: packet, now: 0, due: 0, attempts: 0, done: false,
+    }
+}
+
+/// Configure an active open before sending its first INIT.
+pub fn Connect.with_features(move c: Connect, offered: Features) -> Connect fails { Error } {
+    if c.crossed is .Some(_) || offered.streams == 0 || c.attempts != 0 || c.negotiated is .Some(_) ||
+        c.slots * (c.mtu - 32) < 1500 { fail .InvalidConfig }
+    c.offered = offered
+    c.packet.truncate(32)
+    c.packet.put_u32_le(8, 0)
+    c.packet.put_u32_be(20, (c.slots * (c.mtu - 32)).to_u32())
+    c.packet.put_u16_be(24, offered.streams)
+    c.packet.put_u16_be(26, offered.streams)
+    extensions(mut c.packet, offered)
+    seal(mut c.packet)
+    c
+}
+
+/// Reply to a simultaneous INIT on this same transport. Reuse the same fresh challenge on repeats.
+pub fn Connect.reply_to_init(mut c: Connect, bytes: [u8], challenge: [u8], now: u64) -> Vec<u8> fails { Error } {
+    update_time(mut c, now)?
+    if c.done || (c.expires != 0 && now >= c.expires) { fail .TimedOut }
+    let listener = Listener.new(c.local, c.port, c.mtu, c.slots, c.ipv6, c.offered, challenge)?
+    let reply = Vec.new<u8>()
+    reply.push_bytes(listener.init(bytes, now)?)
+    if c.crossed is .Some(previous) {
+        if !same_peer(previous, listener.config) || !std.bytes.eq(challenge, c.challenge.view_of()) {
+            fail .WrongAssociation
+        }
+    } else {
+        if c.negotiated is .Some(active) && !same_peer(active, listener.config) { fail .WrongAssociation }
+        c.crossed = .Some(listener.config)
+        c.challenge.push_bytes(challenge)
+        c.expires = listener.expires
+    }
+    reply
+}
+
+priv fn same_peer(left: Config, right: Config) -> bool {
+    left.peer.tag == right.peer.tag && left.peer.initial_tsn == right.peer.initial_tsn &&
+        left.features == right.features
+}
+
+pub fn Connect.deadline(c: Connect) -> Option<u64> {
+    if c.done { return .None }
+    .Some(c.due)
+}
+
+priv fn update_time(mut c: Connect, now: u64) fails { Error } {
+    if now < c.now || now > std.u64.MAX - 60000 { fail .InvalidTime }
+    c.now = now
+}
+
+/// Poll immediately after construction or accepting INIT ACK, then at the deadline.
+pub fn Connect.poll(mut c: Connect, now: u64) -> Option<[u8]> from { c } fails { Error } {
+    update_time(mut c, now)?
+    if c.done || now < c.due { return .None }
+    if c.attempts >= 9 { fail .TimedOut }
+    c.due = now + std.num.min(1000 << c.attempts, 60000)
+    c.attempts += 1
+    .Some(c.packet.view_of())
+}
+
+priv fn cookie(chunk: [u8]) -> [u8] from { chunk } fails { Error } {
+    let at: u64 = 20
+    let start: u64 = 0
+    let end: u64 = 0
+    while at < chunk.len() {
+        if chunk.len() - at < 4 { fail .InvalidPacket }
+        let kind = std.bytes.load_u16_be(chunk, at)
+        let size = std.bytes.load_u16_be(chunk, at + 2).to_u64()
+        if size < 4 || size > chunk.len() - at { fail .InvalidPacket }
+        if kind == 7 {
+            if start != 0 || size == 4 { fail .InvalidPacket }
+            start = at + 4
+            end = at + size
+        }
+        at += aligned(size)
+    }
+    if start == 0 { fail .InvalidPacket }
+    chunk[start..end]
+}
+
+/// Return the association exactly once after COOKIE ACK, including any bundled DATA.
+pub fn Connect.receive(mut c: Connect, bytes: [u8], now: u64) -> Option<Association> fails { Error } {
+    verify(bytes, c.port, c.local.port, c.local.tag)?
+    update_time(mut c, now)?
+    if c.done { fail .InvalidPacket }
+    if bytes[12] == 10 && c.crossed is .Some(crossed) {
+        if now >= c.expires || std.bytes.load_u16_be(bytes, 14) != 36 ||
+            !std.bytes.eq(bytes[16..48], c.challenge.view_of()) { fail .InvalidPacket }
+        let a = Association.established(crossed)?
+        a.cookie = c.challenge.clone()
+        a.receive(bytes, now)?
+        c.done = true
+        return .Some(move a)
+    }
+    if c.attempts == 0 { fail .InvalidPacket }
+    let size = std.bytes.load_u16_be(bytes, 14).to_u64()
+    if c.negotiated is .Some(config) {
+        if bytes[12] != 11 || size != 4 { fail .InvalidPacket }
+        let a = Association.established(config)?
+        if now < c.expires { a.cookie = c.challenge.clone() }
+        a.now = now
+        chunks(mut a, bytes, 16, now)?
+        c.done = true
+        return .Some(move a)
+    }
+    if bytes[12] != 2 || size < 24 || aligned(size) + 12 != bytes.len() { fail .InvalidPacket }
+    let peer = Endpoint {
+        port: c.port, tag: std.bytes.load_u32_be(bytes, 16), initial_tsn: std.bytes.load_u32_be(bytes, 28),
+    }
+    let window = std.bytes.load_u32_be(bytes, 20)
+    if peer.tag == 0 || window < 1500 || std.bytes.load_u16_be(bytes, 24) == 0 ||
+        std.bytes.load_u16_be(bytes, 26) == 0 { fail .InvalidPacket }
+    let features = negotiate(bytes[12..12 + size], c.offered)?
+    let selected = Config {
+        features: features, local: c.local, peer: peer, stream: 0, mtu: c.mtu, slots: c.slots,
+        peer_window: window, ipv6: c.ipv6,
+    }
+    if c.crossed is .Some(other) && !same_peer(other, selected) { fail .WrongAssociation }
+    let token = cookie(bytes[12..12 + size])?
+    if 16 + aligned(token.len()) > c.mtu { fail .TooLarge }
+    header(mut c.packet, c.local.port, c.port, peer.tag)
+    c.packet.push(10)
+    c.packet.push(0)
+    c.packet.push_u16_be((4 + token.len()).to_u16())
+    c.packet.push_bytes(token)
+    seal(mut c.packet)
+    c.negotiated = .Some(selected)
+    c.attempts = 0
+    c.due = now
+    .None
+}

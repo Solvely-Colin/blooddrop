@@ -1,0 +1,77 @@
+namespace blooddrop
+
+test "only a clean unclaimed expiry can renew a terminal QR" {
+    let ok = PairResponse { status: 200, body: "offer" }
+    assert waiting_offer(ok, 10, 11)? == .Some("offer")
+    assert (try waiting_offer(ok, 11, 11)) is .Err(.Timeout)
+    let gone = PairResponse { status: 404, body: "" }
+    assert (try waiting_offer(gone, 9, 11)) is .Err(.Timeout)
+    assert waiting_offer(gone, 11, 11)? is .None
+    let limited = PairResponse { status: 429, body: "" }
+    assert (try waiting_offer(limited, 11, 11)) is .Err(.Timeout)
+}
+
+test "QR room and continuation secrets stay with the two peers" {
+    let ticket = std.text.repeat("03", 32)
+    let secret = std.text.repeat("de", 32)
+    let id = phone_locator(ticket)
+    let next = next_ticket(secret, ticket)
+    assert digest_text(id) && digest_text(next)
+    assert id != ticket && next != ticket && next != id
+    assert next != next_ticket(ticket, secret) && phone_locator(next) != id
+    let owner = std.text.repeat("f", 64)
+    let room = PhoneRoom { origin: "https://inbox.example.test", id: id.clone(),
+        owner: owner.clone(), deadline: now_ms() + 10000 }
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/api/pair", 200, "ok")
+        let point = std.text.repeat("04", 65)
+        assert phone_request(room, "open", point, "-")?.status == 200
+        let req = http.ClientStubCtrl.requests()
+        assert req.len() == 1 && req[0].url == "https://inbox.example.test/api/pair"
+        let wire = "$id open $owner $point -"
+        assert req[0].body == http.ClientBody.Bytes { data: std.bytes.of_str(wire) }
+        assert !wire.contains(ticket) && !wire.contains(secret) && !wire.contains(next)
+        room.deadline = 0
+        assert (try phone_request(room, "offer", "-", "-")) is .Err(.Timeout)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "the QR sender shares file delivery without a device key form" {
+    let page = phone_page()
+    assert blooddrop.signal.page_policy(page).is_some()
+    for required in ["Pair & send", "history.replaceState(null,'',location.pathname)", "phoneFragment()",
+        "await keys('device')", "fetch('/api/pair'", "credentials:'omit'", "redirect:'error'",
+        "stun:stun.cloudflare.com:3478", "udpOnly(pc.localDescription.sdp)", "blooddrop.inbox.v1",
+        "crypto.subtle.verify(", "el('pick').multiple=true", "channel.send(windowData.", "flow.ack("] {
+        assert page.contains(required)
+    }
+    for forbidden in ["type=\"password\"", "Paste your private", "/api/inbox/", "turn:", "turns:",
+        "/api/pro", "/*PAIR_MODE*/", "/*PHONE_PAIR*/", "/*PAIR_CRYPTO*/", "/*LOCAL_POST*/",
+        "/*DIRECT_CANDIDATES*/", "/*LOCAL_PAIR*/", "FLOW_BINARY", "STUN_ENDPOINT", "<script src="] {
+        assert !page.contains(forbidden)
+    }
+    assert std.text.count(page, "fetch(") == 1
+    assert !inbox_page().contains("phoneFragment()")
+}
+
+test "multiple adapters share a UDP port and never introduce a relay" {
+    provide { std.sys.Random.Live } {
+        let address = std.sys.SocketAddr.parse("10.0.0.4:5678")?
+        let host = ice.Candidate.new(address, .Host, 65535)
+        let pin = dtls.Fingerprint.parse("01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20")?
+        let answer = direct_answer(host, pin)?
+        let lan = std.sys.Ipv4Addr.parse("192.168.4.90")?
+        let vpn = std.sys.Ipv4Addr.parse("100.73.0.55")?
+        phone_candidates(mut answer, address, [lan, lan, std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.UNSPECIFIED, vpn])
+        assert answer.candidates.len() == 3
+        for item in answer.candidates {
+            assert item.kind == .Host
+            let .Numeric(socket) = item.address else { assert false; return }
+            assert socket.port() == 5678
+        }
+        assert answer.candidates[0].priority > answer.candidates[1].priority
+        let parsed = webrtc.sdp.parse(answer.text()?)?
+        require_direct(parsed)?
+    }
+}

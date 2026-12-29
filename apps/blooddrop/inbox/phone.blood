@@ -1,0 +1,156 @@
+namespace blooddrop
+
+priv const PHONE_INTRO: str = r###"<p id="intro">Scan the QR code in your server’s terminal to get started.</p>"###
+
+priv const PHONE_PAIR: str = r###"
+function phoneFragment(){
+ const value=location.hash.slice(1);
+ history.replaceState(null,'',location.pathname);
+ const parts=/^v1\.([0-9a-f]{64})(?:\.([0-9a-f]{16}))?$/.exec(value);
+ return parts?{ticket:parts[1],slot:parts[2]||''}:null;
+}
+const internet=location.protocol==='https:';
+let invitation=phoneFragment();
+let phoneReady=false;
+const deviceSlot=id=>'qr:'+id.slice(0,16);
+/*DIRECT_CANDIDATES*/
+function phoneIce(){
+ return {iceServers:internet?[{urls:'STUN_ENDPOINT'}]:[],iceCandidatePoolSize:0};
+}
+const expiredPhone='This code expired or was used. Scan the newest QR in your terminal. If pairing ended, run pair again.';
+const wrongBrowser='Open this QR in the browser you paired, or run pair with a new device label on the server.';
+async function initPhone(){
+ el('fileLabel').textContent='Choose files to send';
+ el('pick').multiple=true;
+ el('send').disabled=true;
+ el('intro').textContent='Send files straight to the server that showed this QR. Keep this tab open until delivery is verified.';
+ if(!invitation){note('Open this page from the QR on your server. Refreshing removes the private code. Scan again instead.');return}
+ if(invitation.slot){
+  const scanned=invitation;
+  const auth=await credential('get',null,deviceSlot(scanned.slot));
+  if(scanned!==invitation)return;
+  if(!auth?.key||!keyPattern.test(auth.device)||!auth.device.startsWith(invitation.slot)){note(wrongBrowser);return}
+  showKey(auth);
+  el('send').textContent='Send to server';
+ }else{
+  el('intro').textContent='Only pair with your own server. Pairing saves a device key in this browser. Files travel directly to that server.';
+  el('send').textContent='Pair & send';
+ }
+ if(internet)el('intro').textContent+=' Cloudflare STUN helps find a direct route.';
+ phoneReady=true;
+ el('send').disabled=forgetting;
+}
+// Some mobile browsers reuse the current tab for the second scan. A new
+// invitation must never take over a selection or a running transfer.
+window.addEventListener('hashchange',()=>{
+ const fresh=phoneFragment();
+ if(!supported||working||!fresh)return;
+ invitation=fresh;remembered=null;phoneReady=false;
+ el('bar').hidden=el('digest').hidden=el('stored').hidden=true;
+ el('pick').value='';note('');
+ initPhone().catch(()=>note(wrongBrowser));
+});
+async function forgetPhone(){
+ if(!remembered)return;
+ const current=invitation,auth=remembered;
+ try{
+  await credential('delete',null,deviceSlot(auth.device));
+  if(invitation!==current||auth!==remembered)return;
+  remembered=null;phoneReady=false;
+  el('stored').hidden=true;el('send').disabled=true;
+  note('Forgot this key. To reconnect, revoke the old label on the server and pair again.');
+ }catch{if(invitation===current&&auth===remembered)note('Could not update browser storage.')}
+}
+function phoneSigner(){
+ if(!invitation||!phoneReady)throw Error(expiredPhone);
+ if(invitation.slot&&!remembered)throw Error(wrongBrowser);
+ return remembered;
+}
+// Same-origin only. Neither the QR ticket nor a device key goes in a request.
+async function roomPost(r,op,signal,point='-',box='-'){
+ signal.throwIfAborted();
+ const body=utf.encode([r.id,op,op==='key'?'-':r.proof,point,box].join(' '));
+ if(body.length>16384)throw Error('The network description is too large.');
+ const res=await fetch('/api/pair',{method:'POST',credentials:'omit',redirect:'error',
+  cache:'no-store',headers:{'Content-Type':'application/octet-stream'},body,signal});
+ if(res.status===429)throw Error('Pairing is busy. Wait a minute, then scan a new code.');
+ if(res.status===404&&op==='key')return '';
+ if(res.status===204&&op==='take')return '';
+ if(res.status!==200)throw Error(expiredPhone);
+ const value=await res.text();
+ if(!value||value.length>16384)throw Error('Invalid inbox response.');
+ return value;
+}
+function phoneWait(signal,ms){
+ signal.throwIfAborted();
+ return new Promise(resolve=>{
+  const timer=setTimeout(done,ms);
+  function done(){clearTimeout(timer);signal.removeEventListener('abort',done);resolve()}
+  signal.addEventListener('abort',done,{once:true});
+ });
+}
+// Look up the next room before gathering candidates on a changed network.
+// The receiver can take up to a minute to notice a missing sender.
+async function phoneRoom(signal,recovering){
+ const current=invitation,ticket=current.ticket;
+ const r={id:await sha('blooddrop/inbox/room/v1/'+ticket),proof:hex(crypto.getRandomValues(new Uint8Array(32)))};
+ const deadline=Date.now()+(recovering?75000:8000);
+ for(let n=0;n<(recovering?51:current.continuation?20:1);n++){
+  if(n)await phoneWait(signal,recovering?1500:400);
+  signal.throwIfAborted();
+  if(Date.now()>=deadline)break;
+  let remote;
+  try{remote=await roomPost(r,'key',signal)}
+  catch(e){
+   if(recovering&&e instanceof TypeError&&!signal.aborted)continue;
+   throw e;
+  }
+  if(remote&&Date.now()<deadline)return {current,ticket,r,remote};
+ }
+ signal.throwIfAborted();
+ phoneReady=false;
+ throw Error(recovering?'Could not reconnect. Run pair again and choose the same file to resume.':expiredPhone);
+}
+async function phonePair(pc,existing,signal,{current,ticket,r,remote}){
+ const local=await makeKeys();
+ const keys=await derive(local,remote,{binding:utf.encode('blooddrop/inbox/v1/'+ticket)});
+ let auth=existing;
+ if(!auth){
+  const bytes=await keys('device');
+  try{auth=await importSigner(hex(bytes))}finally{bytes.fill(0)}
+ }
+ const signed=await signOffer(auth,r.id,udpOnly(pc.localDescription.sdp));
+ const offer=await encryptText(await keys('offer'),JSON.stringify(signed));
+ signal.throwIfAborted();
+ if(invitation!==current||current.ticket!==ticket)throw Error(expiredPhone);
+ // A consumed ticket can never be reused, including during recovery.
+ phoneReady=false;
+ if(await roomPost(r,'join',signal,local.publicKey,offer)!=='ok')throw Error(expiredPhone);
+ note('Finding a direct route…');
+ let sealed='';
+ for(let i=0;i<39&&!sealed;i++){
+  await phoneWait(signal,i<4?350:850);
+  sealed=await roomPost(r,'take',signal);
+ }
+ if(!sealed)throw Error('The server did not answer. Check its terminal, then scan a fresh code.');
+ let reply;
+ try{reply=JSON.parse(await decryptText(await keys('answer'),sealed))}
+ catch{throw Error('Could not authenticate the inbox. No file was sent.')}
+ await applyAnswer(pc,auth,signed,reply,signal);
+ const next=await crypto.subtle.sign('HMAC',auth.key,utf.encode('blooddrop/inbox/next/v1\n'+ticket));
+ signal.throwIfAborted();
+ if(invitation!==current||current.ticket!==ticket)throw Error(expiredPhone);
+ current.ticket=hex(new Uint8Array(next));
+ current.slot=auth.device.slice(0,16);current.continuation=true;
+ if(!existing){
+  showKey(auth);
+  credential('save',auth,deviceSlot(auth.device)).catch(()=>{
+   if(invitation===current&&remembered===auth)el('intro').textContent='Your browser could not save this pairing. Keep this tab open. Use a new device label next time.';
+  });
+ }
+ el('send').textContent='Send to server';
+ // Tombstone only after the authenticated answer arrived.
+ roomPost(r,'close',signal).catch(()=>{});
+ return auth;
+}
+"###

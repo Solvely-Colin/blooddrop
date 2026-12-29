@@ -1,0 +1,395 @@
+namespace blooddrop
+
+/// The opt-in session shares the regular encrypted queue, file verification
+/// and transport recovery. No directory enumeration or writes before consent.
+priv const SYNC_START: str = r###"
+<button id="syncStart" aria-haspopup="dialog">
+ <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9a8.5 8.5 0 0 1 15-3l2 3m0-6v6h-6M20 15a8.5 8.5 0 0 1-15 3l-2-3m0 6v-6h6"/></svg>
+ <span>Auto Sync<small id="syncHint">Keep a folder in sync across devices</small></span>
+ <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+</button>
+"###
+
+priv const SYNC_MARKUP: str = r###"
+<dialog id="syncSetup" aria-labelledby="syncTitle">
+ <div class="planHead"><h2 id="syncTitle">Auto Sync</h2><button class="quiet" id="syncClose">Close</button></div>
+ <p>After you both agree, BloodDrop sends this folder, including subfolders, then watches for new files and edits. Keep both pages open. Earlier versions stay on the other device.</p>
+ <p><strong>Automatic checks can miss edits</strong> that keep the same file size and modification time. Choose <strong>Check contents &amp; sync</strong> to read the whole folder and send changes.</p>
+ <p>Use a dedicated folder without private material. Updates can use mobile data.</p>
+ <p id="syncPrompt" role="status"></p>
+ <button class="primary" id="syncPick">Choose source folder</button>
+</dialog>
+<section id="syncPanel" hidden aria-label="Auto Sync">
+ <strong id="syncPath"></strong>
+ <p id="syncStatus" role="status"></p>
+ <small id="syncDetails"></small>
+ <div class="actions">
+  <button class="primary" id="syncPair" hidden>Pair for Auto Sync</button>
+  <button class="primary" id="syncToFolder" hidden>Sync to folder</button>
+  <button class="soft" id="syncToTab" hidden>Sync in this tab</button>
+  <button class="primary" id="syncNow" hidden>Sync now</button>
+  <button class="soft" id="syncVerify" hidden>Check contents &amp; sync</button>
+  <button class="soft" id="syncPause" hidden>Pause sync</button>
+  <button class="quiet" id="syncStop" hidden>Stop sync</button>
+ </div>
+</section>
+"###
+
+priv const SYNC_STYLE: str = r###"
+#syncStart{width:100%;margin:8px 0;padding:13px 16px;gap:14px;background:var(--ink);color:var(--paper);border-radius:14px;text-align:left}
+#syncStart span{flex:1;min-width:0;font-size:18px;font-weight:750}
+#syncStart small{display:block;margin-top:3px;color:inherit;font-size:14px;font-weight:500}
+#syncStart svg:first-child{background:#ffca3a;color:#211b18;padding:8px;border-radius:50%;width:40px;height:40px}
+#syncPanel,.syncPitch{padding:15px 16px;margin:14px 0;background:var(--tint);border-radius:14px;overflow-wrap:anywhere}
+#syncPanel strong{display:block;font-size:18px;unicode-bidi:isolate}
+#syncPanel p,#planDialog .syncPitch p{margin:6px 0;line-height:1.4}
+#syncPanel small,.syncPitch small{display:block;line-height:1.45}
+#syncPanel .actions{gap:6px;margin-top:10px}
+#syncPanel button{padding:10px;font-size:15px}
+#syncPanel .soft{background:var(--surface)}
+#syncPanel .quiet{color:var(--ink)}
+#planDialog .syncPitch h3{margin:0;font-size:22px;letter-spacing:-.02em}
+#syncPrompt:empty{display:none}
+@media(hover:hover) and (pointer:fine){#syncStart:hover svg:first-child{transform:rotate(30deg)}}
+@media(prefers-reduced-motion:no-preference){#syncStart svg:first-child{transition:transform .25s var(--ease)}}
+"###
+
+priv const SYNC_CLIENT: str = r###"
+const picker=typeof window.showDirectoryPicker==='function';
+if(!picker){
+ el('syncHint').textContent='Receive here or start from a desktop browser';
+}
+el('syncStart').onclick=()=>{
+ if(!sender||!toolsAllowed()||collecting||phase!=='idle'||dead)return;
+ el('syncPrompt').textContent=!online?'Use hosted pairing to start Auto Sync.':
+  !picker?'To send from a folder, open BloodDrop in a desktop browser with directory access. This device can still receive changes.':'';
+ el('syncPick').hidden=!online||!picker;
+ el('syncSetup').showModal();
+};
+el('syncClose').onclick=()=>el('syncSetup').close();
+let picking=0;
+el('syncSetup').onclose=()=>{picking++};
+function newSync(name){
+ return {name,round:1,active:false,paused:false,busy:false,saved:[],bytes:0,files:0,
+  remaining:Number(flow.wasm.drop_sync_budget()),slots:limit(0),memory:0};
+}
+function checkSync(s){
+ if(dead||sync!==s||stopped())throw Error();
+}
+function syncStatus(text,detail=''){
+ el('syncPath').textContent=sync.name;el('syncStatus').textContent=text;
+ el('syncDetails').textContent=detail;show('syncPanel');
+}
+function syncAllowance(s){
+ const updates='After the first batch, up to '+size(s.remaining)+' or '+fileCount(s.slots)+' of updates.';
+ if(sender)return updates+' Keep both pages open.';
+ return updates+' This tab can keep '+fileCount(limit(0)-queue.items.length)+' more after this batch, subject to storage and list limits.';
+}
+function syncSelection(all){
+ el('syncToFolder').disabled=!all||sync.busy;
+ el('syncToTab').disabled=!all||sync.busy||!sync.tabItems;
+ if(!sync.active&&!sender)el('syncDetails').textContent=!all?'Select every file to sync, or receive the selection just once.':
+  sync.tabItems?syncAllowance(sync):'These paths do not fit in a tab archive. '+(picker?'Choose a folder or receive once.':'Receive once instead.');
+}
+el('syncPick').onclick=async()=>{
+ const dialog=el('syncSetup'),ticket=++picking;
+ if(dead||!toolsAllowed()||!online||!dialog.open||collecting||phase!=='idle')return;
+ const permitted=syncPermission();
+ const check=()=>{if(dead||!permitted()||ticket!==picking||!dialog.open||phase!=='idle')throw Error()};
+ el('syncPick').disabled=collecting=true;
+ try{
+  const handle=await window.showDirectoryPicker({mode:'read'});
+  check();el('syncPrompt').textContent='Checking the selected folder…';
+  const name=syncRoot(handle.name);
+  const batch=await syncScan(handle,new Map(),check);
+  check();
+  const q=newQueue(batch.items);
+  if(batch.items.length)validateQueue(q);
+  sync=Object.assign(newSync(name),{source:handle,snapshot:batch.snapshot,permitted});
+  dialog.close();phase='sync-review';queue=q;compact();hide('sample','reach');
+  show('reset','syncPair');panel('Auto Sync','One-way folder updates');
+  title('Review your folder','The other device will receive every file below and future changes after approval.');
+  syncStatus(fileCount(q.items.length)+' · '+size(q.total),syncAllowance(sync));
+  renderQueue();el('syncPair').focus();
+ }catch(e){
+  if(e.name!=='AbortError'&&dialog.open)el('syncPrompt').textContent='Check folder permissions, supported names and queue limits. Try a smaller folder.';
+ }finally{collecting=false;el('syncPick').disabled=false}
+};
+function syncRoot(name){
+ if(typeof name!=='string'||/[\\/]/.test(name))throw Error();
+ const item=queueEntry(name,0,null);
+ validateQueue(newQueue([item]));
+ return item.path;
+}
+// Recheck the same sender and session before pairing and every offer.
+// Approval of the pairing digits can come minutes after the invitation.
+async function authorizeSync(s,expected){
+ const current=()=>!dead&&sync===s&&phase===expected;
+ if(!current())return false;
+ try{
+  if(!s.permitted())throw Error();
+  /*RECHECK_CHANGES*/
+  if(!s.permitted())throw Error();
+  return current();
+ }catch{
+  if(current())fail('Auto Sync access could not be confirmed. Check your connection and access, or start over to send the folder once.');
+  return false;
+ }
+}
+el('syncPair').onclick=async()=>{
+ if(phase!=='sync-review'||!sync||el('syncPair').disabled)return;
+ el('syncPair').disabled=true;
+ if(!await authorizeSync(sync,'sync-review'))return;
+ hide('syncPanel','syncPair');launchQueue();
+};
+function debitSync(s,count,bytes){
+ if(count>s.slots||bytes>s.remaining)throw Error();
+ s.slots-=count;s.remaining-=bytes;
+}
+async function syncMessage(data){
+ if(!online||!peerAnswer||!pairedId||data.length>2048||
+    !(phase==='approval'&&!sync||phase==='sync-wait'&&sync?.active))throw Error();
+ const fields=/^sync ([1-9][0-9]{0,4}) (0|[1-9][0-9]{0,4}) (0|[1-9][0-9]{0,15}) (.+)$/.exec(data);
+ if(!fields)throw Error();
+ if(!flow)flow=await engine();
+ if(dead||stopped())return;
+ const name=syncRoot(JSON.parse(fields[4])),count=Number(fields[2]),total=Number(fields[3]);
+ if(count>limit(0)||!Number.isSafeInteger(total)||!count&&total)throw Error();
+ if(sync){
+  if(sync.name!==name||Number(fields[1])!==sync.round+1||!count)throw Error();
+  debitSync(sync,count,total);sync.round++;
+ }else{
+  if(fields[1]!=='1')throw Error();
+  sync=newSync(name);
+ }
+ phase='manifest';hide('compare');watch(60000);
+ if(count)manifest={count,total,bytes:0,items:[]};
+ else await syncOffer(newQueue([]));
+}
+// A sender can name its own folder "Update 2". Give every tab batch,
+// including the first, a separate root and check the actual combined ZIP
+// paths with the same Blood policy used for an ordinary queue.
+function syncTabItems(s,q){
+ const items=q.items.map(item=>({...item,path:'Update '+s.round+'/'+item.path}));
+ if(items.length)validateQueue(newQueue([...s.saved,...items]));
+ return items;
+}
+async function syncOffer(q){
+ const s=sync;checkSync(s);
+ if(q.items.some(x=>!x.path.startsWith(s.name+'/')))throw Error();
+ if(!s.active||s.browser){
+  try{s.tabItems=syncTabItems(s,q)}
+  catch{
+   s.tabItems=null;
+   if(s.active){fail('This update would exceed the tab archive limits. Save your previous copies before pairing again.');return}
+  }
+ }
+ queue=q;phase='offer';compact();hide('file','resume');
+ if(s.active){await syncReceive(s);return}
+ panel('Auto Sync request','Review before allowing changes');
+ title('Keep receiving changes?','Allow new files and detected edits from this folder while connected. Edits that keep the same size and modification time can be missed. Nothing is deleted.');
+ syncStatus('Choose a destination outside the source folder, including on shared drives. If you use this tab, save your copies before closing.');
+ if(!picker)el('syncStatus').textContent='Keep changes in this tab and save them before closing. This browser cannot write directly to a folder.';
+ show('syncToTab','cancel');if(picker)show('syncToFolder');
+ if(q.items.length){el('accept').textContent='Receive once';show('accept')}
+ el('cancel').textContent='Decline';
+ renderQueue();watch(600000);
+}
+function receiveOnce(){
+ if(sync.active||sync.busy||!queue.items.length||!send('sync once'))return false;
+ detachSync();return true;
+}
+el('syncToFolder').onclick=()=>allowSync(true);
+el('syncToTab').onclick=()=>allowSync(false);
+async function allowSync(folder){
+ const s=sync;
+ if(!s||s.active||s.busy||dead||phase!=='offer'||!folder&&!s.tabItems||queue.items.some(x=>x.skip))return;
+ s.busy=true;syncSelection(true);
+ try{
+  const dest=folder?await window.showDirectoryPicker({mode:'readwrite'}):null;
+  checkSync(s);
+  if(phase!=='offer'||queue.items.some(x=>x.skip)||folder&&dest?.kind!=='directory')throw Error();
+  if(!send('sync accept'))return;
+  s.active=true;s.destination=dest;s.browser=!dest;
+  hide('syncToTab','syncToFolder','accept','selectFiles','cancel');
+  await syncReceive(s);
+ }catch(e){
+  if(dead||sync!==s)return;
+  if(s.active)fail('Auto Sync could not start.');
+  else if(e.name!=='AbortError')warn('Check access to the destination folder or choose Sync in this tab.');
+ }finally{if(sync===s&&!s.active){s.busy=false;syncSelection(!queue.items.some(x=>x.skip))}}
+}
+// Permission can expire between two items or while reconnecting. Query
+// without prompting and discard results belonging to a stopped session.
+async function syncWritable(s){
+ let allowed=false;
+ try{allowed=await s.destination.queryPermission({mode:'readwrite'})==='granted'}catch{}
+ if(dead||sync!==s||stopped())return false;
+ if(!allowed)fail('Folder access was lost. Pair again and choose a writable folder. Previously saved files are unchanged.');
+ return allowed;
+}
+async function syncReceive(s){
+ checkSync(s);s.busy=false;warn('');
+ if(s.destination&&!queue.items.length&&!await syncWritable(s))return;
+ if(s.browser)queue.items=s.tabItems;
+ s.tabItems=null;
+ queue.persisted=!!s.destination;
+ queue.retained=s.memory;
+ syncStatus('Receiving updates',s.browser?'Save your copies before leaving this tab.':'Verified files go into a new folder. Edits are saved as versions.');
+ show('syncStop');hide('cancel');
+ await nextFile();
+}
+function syncReply(value){
+ const s=sync;
+ if(value==='sync stop'){stopSync(false);return true}
+ // Keep the first destination marker across file and connection changes.
+ if(s.active&&phase==='receipt'&&recovery)s.marker??=syncMarker();
+ // A verified download can still be copying to the destination. Only
+ // advancing whole writes can extend the wait. They never commit an item.
+ if(s.active&&phase==='receipt'&&/^sync saving (0|[1-9][0-9]{0,15})$/.test(value)){
+  const n=Number(value.slice(12));
+  const wait=Number.isSafeInteger(n)?flow.wasm.drop_sync_save_wait(BigInt(s.written),BigInt(n),BigInt(meta.size)):0;
+  if(wait){
+   s.written=n;
+   const closing=n===meta.size;
+   title('Saving…',closing?'Waiting for the other device to finish saving.':size(n)+' of '+size(meta.size)+' written on the other device.');
+   watch(wait);return true;
+  }
+ }
+ if(!s.active&&phase==='offered'){
+  if(value==='sync once'&&queue.items.length){detachSync();return true}
+  if(value==='sync accept'){
+   s.active=true;hide('cancel');show('syncStop');syncStatus('Sending the first batch');
+   if(!queue.items.length)finishSyncBatch();
+   return true;
+  }
+ }
+ if(s.active&&phase==='sync-ack'&&value==='sync done '+s.round){
+  // The receiver sent a verified receipt for every entry and committed
+  // the entire round. Only now can the source snapshot become a baseline.
+  s.previous=s.snapshot;s.snapshot=null;
+  syncIdle(s);return true;
+ }
+ if(!s.active||value.startsWith('sync ')||value==='skip'||value==='omit'||phase==='sync-ack'||phase==='sync-wait'){
+  fail('Unexpected Auto Sync response.');return true;
+ }
+ return false;
+}
+function syncHistory(s){
+ if(!s.browser)return;
+ const rows=s.saved.slice();
+ // Keep older revisions downloadable under their own batch paths.
+ if(queue&&queue.items!==s.saved){
+  for(const item of queue.items)if(item.blob)rows.push(item);
+  s.memory=queue.retained;
+ }
+ s.saved=rows;
+ queue=newQueue(rows);
+ queue.retained=s.memory;queue.started=true;queue.index=queue.verified=rows.length;
+ queue.total=queue.done=rows.reduce((n,item)=>n+item.size,0);
+}
+function finishSyncBatch(){
+ const s=sync;
+ clearTimeout(timer);endPower();
+ hide('file','bar','pause','checkpoint','skipFile','cancel','rate','compare','hash');
+ if(sender){
+  phase='sync-ack';watch(60000);return;
+ }
+ syncHistory(s);syncIdle(s);send('sync done '+s.round);
+}
+function syncIdle(s){
+ phase='sync-wait';clearTimeout(timer);clearInterval(reportTimer);
+ const location=s.destination?syncFolderName(s.destination):'';
+ const slots=s.browser?Math.min(s.slots,limit(0)-s.saved.length):s.slots;
+ title('Auto Sync',sender?'Automatic checks use file size and modification time. Check contents to catch edits that keep both unchanged.':
+  s.browser?'Save individual files below. Stop sync to prepare a ZIP before closing this tab.':
+  'New files and versions are saved in a separate folder. Keep both pages open.');
+ panel('Auto Sync','Direct · Encrypted');
+ el('state').textContent='Auto Sync · Connected';
+ syncStatus((sender?'Watching':'Connected')+' · '+fileCount(s.files)+' verified · '+size(s.bytes),
+  location?'Saved under '+location:'Updates remaining · '+fileCount(slots)+' or '+size(s.remaining)+(s.browser?' · Subject to tab storage and list limits':''));
+ show('syncStop');hide('cancel');
+ if(sender){
+  queue=null;selected=null;hide('queue');
+  show('syncNow','syncVerify','syncPause');scanControls(false);
+  scheduleSync(s);
+ }else if(s.browser&&queue.items.length)renderQueue();
+ else{queue=null;hide('queue')}
+}
+function scheduleSync(s){
+ clearTimeout(s.timer);
+ if(sync!==s||dead||s.paused||s.busy||phase!=='sync-wait')return;
+ s.timer=setTimeout(()=>scanChanges(s),flow.wasm.drop_sync_interval(document.hidden?1:0));
+}
+function scanControls(busy){
+ el('syncPause').disabled=busy;
+ el('syncNow').disabled=el('syncVerify').disabled=busy||sync.paused;
+}
+async function scanChanges(s,verify=false){
+ if(!s||s!==sync||s.busy||s.paused||!sender||phase!=='sync-wait'||dead)return;
+ clearTimeout(s.timer);s.busy=true;
+ scanControls(true);
+ const check=()=>{
+  checkSync(s);
+  if(phase!=='sync-wait'||!s.permitted())throw Error();
+ };
+ try{
+  check();
+  if(await s.source.queryPermission({mode:'read'})!=='granted')throw Error();
+  check();
+  if(verify)el('syncDetails').textContent='Checking file contents on this device…';
+  const batch=await syncScan(s.source,s.previous,check,verify);
+  check();
+  if(s.marker&&batch.items.some(item=>item.path.includes(' '+s.marker+'/'))){
+   fail('Auto Sync stopped. The destination is inside the source. Pair again and choose a folder outside the source tree.');
+   return;
+  }
+  if(!batch.items.length){
+   s.previous=batch.snapshot;
+   el('syncDetails').textContent='Last checked '+new Date().toLocaleTimeString()+(verify?' · No content changes':' · No new files, size or date changes');
+   return;
+  }
+  if(!await authorizeSync(s,'sync-wait'))return;
+  check();
+  const q=newQueue(batch.items);validateQueue(q);
+  if(q.items.length>s.slots||q.total>s.remaining){fail('Auto Sync reached the update limit. Pair again to continue.');return}
+  debitSync(s,q.items.length,q.total);
+  s.snapshot=batch.snapshot;s.round++;queue=q;selected=q.items[0].file;
+  hide('syncNow','syncVerify','syncPause');
+  syncStatus('Sending '+fileCount(q.items.length)+' · '+size(q.total));
+  offerQueue();
+ }catch{
+  if(sync===s&&!dead)fail('Auto Sync stopped. Check folder access, file names and your connection before pairing again.');
+ }finally{
+  s.busy=false;
+  if(sync===s&&!dead&&phase==='sync-wait'){
+   scanControls(false);scheduleSync(s);
+  }
+ }
+}
+el('syncNow').onclick=()=>scanChanges(sync);
+el('syncVerify').onclick=()=>scanChanges(sync,true);
+el('syncPause').onclick=()=>{
+ const s=sync;
+ if(!s||!sender||s.busy||phase!=='sync-wait')return;
+ s.paused=!s.paused;scanControls(false);
+ el('syncPause').textContent=s.paused?'Resume sync':'Pause sync';
+ syncStatus(s.paused?'Paused · Changes stay here':'Watching for changes');
+ if(s.paused)clearTimeout(s.timer);else scanChanges(s);
+};
+function detachSync(){
+ const s=sync;
+ clearTimeout(s.timer);syncHistory(s);
+ sync=null;manifest=null;
+ hide('syncPanel','syncStop','syncToTab','syncToFolder','syncPair','syncNow','syncVerify','syncPause');
+}
+function stopSync(notify){
+ const s=sync;if(!s)return;
+ if(notify&&channel?.readyState==='open')try{channel.send('sync stop')}catch{}
+ const path=s.destination?syncFolderName(s.destination):'';
+ fail('Auto Sync ended.');
+ title('Auto Sync stopped',s.saving?syncSaveWarning:hasCopies()?'Save the verified copies below before leaving.':path?'Saved files remain under '+path+'.':'No more changes will be sent. Previously saved files are unchanged.');
+ panel('Auto Sync stopped','Disconnected');
+}
+el('syncStop').onclick=()=>stopSync(true);
+"###

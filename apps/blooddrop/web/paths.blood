@@ -1,0 +1,33 @@
+namespace blooddrop.web
+
+/// Keep the native and browser file list limits in one place.
+@export("drop_queue_limit")
+pub fn queue_limit(field: u32) -> u32 {
+    match field {
+        0 => blooddrop.flow.MAX_FILES.to_u32(),
+        1 => blooddrop.flow.MAX_MANIFEST.to_u32(),
+        2 => blooddrop.flow.MAX_PATH.to_u32(),
+        3 => blooddrop.flow.MAX_DEPTH.to_u32(),
+        _ => 0,
+    }
+}
+
+/// LF separates UTF-8 names. Validate without first splitting untrusted
+/// bytes into an unbounded vector. Return the one-based invalid entry.
+@export("drop_paths")
+pub fn paths(data: [u8], count: u32) -> u32 {
+    if count == 0 || count > queue_limit(0) || data.len() > blooddrop.flow.MAX_MANIFEST { return 1 }
+    let index = blooddrop.flow.Paths.new()
+    let start: u64 = 0
+    let n: u32 = 0
+    for i in 0..=data.len() {
+        if i == data.len() || data[i] == 10 {
+            n += 1
+            if n > count { return n }
+            let .Ok(path) = try std.text.from_utf8_slice(data[start..i]) else { return n }
+            if !index.add(path) { return n }
+            start = i + 1
+        }
+    }
+    if n == count { 0 } else { n + 1 }
+}

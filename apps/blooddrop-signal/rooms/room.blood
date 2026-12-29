@@ -1,0 +1,217 @@
+namespace blooddrop.rooms
+
+pub const MAX_REQUEST: u64 = 16384
+pub const MAX_RECORD: u64 = 32768
+pub const TTL_MS: u64 = 180000
+
+/// Exact body of the inbox sender's discovery marker, without a newline.
+pub const INBOX_PROTOCOL: str = "blooddrop.inbox.qr.v1"
+
+// The two descriptions always belong to the same round. Reversing replaces
+// the old pair in one write, so storage stays bounded even at maximum size.
+@derive(std.Json, Copy)
+priv enum Round { Initial, Requested, Reversed }
+
+@derive(std.Json)
+priv struct Room {
+    priv id: str
+    priv expires: u64
+    priv owner: str
+    priv public_key: str
+    priv guest: str
+    priv guest_key: str
+    priv round: Round
+    priv initial_offer_digest: str = ""
+    priv offer: str
+    priv answer: str
+}
+
+/// A nonempty record replaces the stored value atomically. Reads never
+/// extend the lease. Only an authorized pending offer returns a wait deadline.
+pub struct Reply {
+    pub status: u16
+    pub body: str = ""
+    pub record: str = ""
+    pub expires: u64 = 0
+}
+
+priv fn status(code: u16) -> Reply { Reply { status: code } }
+
+priv fn repeated(same: bool) -> Reply {
+    if same { Reply { status: 200, body: "ok" } } else { status(409) }
+}
+
+priv fn hex(text: str, n: u64) -> bool { text.len() == n && std.enc.is_lower_hex(text) }
+
+priv fn public_key(value: str) -> bool { value.starts_with("04") && hex(value, 130) }
+
+priv fn envelope(value: str) -> bool {
+    if value.len() < 40 || value.len() > 15000 || value.len() % 4 == 1 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 45 && c != 95 { return false }
+    }
+    true
+}
+
+/// A structurally valid request. Only step checks authority against stored state.
+pub struct Request {
+    priv fields: Vec<str>
+}
+
+/// Bound splitting and reject malformed frames before any room lookup.
+pub fn Request.parse(body: str) -> Option<Request> {
+    if body.len() < 72 || body.len() > MAX_REQUEST || body.byte(64) != 32 { return .None }
+    let spaces: u64 = 0
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if c == 32 { spaces += 1 }
+        if c < 32 || c > 126 || spaces > 4 { return .None }
+    }
+    if spaces != 4 || !hex(body[0..64], 64) { return .None }
+    let f = body.split(" ")
+    if f.len() != 5 { return .None }
+    let op = f[1]
+    if op == "key" {
+        if f[2] != "-" { return .None }
+    } else if !hex(f[2], 64) { return .None }
+    match op {
+        "open" | "join" => { if !public_key(f[3]) { return .None } },
+        "key" | "offer" | "answer" | "take" | "retry" | "check" | "reverse" |
+        "next" | "reply" | "finish" | "close" => { if f[3] != "-" { return .None } },
+        _ => return .None,
+    }
+    if op == "join" || op == "answer" || op == "reverse" || op == "reply" {
+        if !envelope(f[4]) { return .None }
+    } else if f[4] != "-" { return .None }
+    .Some(Request { fields: move f })
+}
+
+pub fn Request.identifier(request: Request) -> view str from { request } { request.fields[0] }
+
+pub fn Request.opens(request: Request) -> bool { request.fields[1] == "open" }
+
+priv fn store_room(r: Room) -> Reply {
+    let text = std.json.encode(r)
+    if text.len() > MAX_RECORD { return status(413) }
+    Reply { status: 200, body: "ok", record: text, expires: r.expires }
+}
+
+priv fn digest(value: str) -> str { std.enc.hex_32(std.crypto.sha256(value)) }
+
+/// Stored lease for the expiry handler, including a closed room's tombstone.
+/// Malformed records are left for operator review and never authorize deletion.
+pub fn deadline(record: str) -> Option<u64> {
+    if record.is_empty() || record.len() > MAX_RECORD { return .None }
+    let .Ok(room) = try std.json.decode<Room>(record) else { return .None }
+    if !hex(room.id, 64) || room.expires < TTL_MS { return .None }
+    .Some(room.expires)
+}
+
+/// One guarded transition per room. The host serializes calls for each identifier.
+/// Wire fields are locator, operation, capability, public key and sealed description.
+pub fn Request.step(request: Request, record: str, now: u64) -> Reply {
+    if record.len() > MAX_RECORD || now > std.u64.MAX - TTL_MS { return status(400) }
+    let id = request.identifier()
+    let f = request.fields.view_of()
+    let op = f[1]
+    let proof = if op == "key" { "" } else { digest(f[2]) }
+    if record.len() == 0 {
+        if op != "open" { return status(404) }
+        return store_room(Room {
+            id: id.to_owned(), expires: now + TTL_MS, owner: proof, public_key: f[3].clone(),
+            guest: "", guest_key: "", round: .Initial, offer: "", answer: "",
+        })
+    }
+    let .Ok(room) = try std.json.decode<Room>(record) else { return status(500) }
+    if room.id != id || room.owner.is_empty() || room.expires < TTL_MS ||
+        room.expires <= now || room.expires > now + TTL_MS { return status(404) }
+    let owner = !proof.is_empty() && std.crypto.ct_eq(proof, room.owner)
+    let guest = !proof.is_empty() && std.crypto.ct_eq(proof, room.guest)
+    let reversed = room.round is .Reversed
+    match op {
+        "open" => repeated(owner && f[3] == room.public_key),
+        "key" => {
+            if !room.guest.is_empty() { return status(404) }
+            Reply { status: 200, body: room.public_key.clone() }
+        },
+        "join" => {
+            if !room.guest.is_empty() {
+                if !guest || room.guest_key != f[3] { return status(409) }
+                if reversed { return repeated(std.crypto.ct_eq(room.initial_offer_digest, digest(f[4]))) }
+                return repeated(room.offer == f[4])
+            }
+            if owner || f[3] == room.public_key { return status(400) }
+            room.guest = proof
+            room.guest_key = f[3].clone()
+            room.offer = f[4].clone()
+            store_room(room)
+        },
+        "offer" => {
+            if !owner { return status(404) }
+            if reversed { return status(409) }
+            if room.offer.is_empty() { return Reply { status: 204, expires: room.expires } }
+            Reply { status: 200, body: "${room.guest_key} ${room.offer}" }
+        },
+        "answer" | "reply" => {
+            let second = op == "reply"
+            let allowed = if second { guest } else { owner }
+            if !allowed { return status(404) }
+            if second != reversed || room.guest.is_empty() { return status(409) }
+            if !room.answer.is_empty() { return repeated(f[4] == room.answer) }
+            room.answer = f[4].clone()
+            store_room(room)
+        },
+        "take" | "finish" => {
+            if op == "take" {
+                if !guest { return status(404) }
+                if reversed { return Reply { status: 200, body: "retry" } }
+            } else {
+                if !owner { return status(404) }
+                if !reversed { return status(409) }
+            }
+            if room.answer.is_empty() { return status(204) }
+            Reply { status: 200, body: room.answer.clone() }
+        },
+        "retry" => {
+            if !guest { return status(404) }
+            if !(room.round is .Initial) { return Reply { status: 200, body: "ok" } }
+            if room.answer.is_empty() { return status(409) }
+            room.round = .Requested
+            store_room(room)
+        },
+        "check" => {
+            if !owner { return status(404) }
+            if !(room.round is .Initial) { return Reply { status: 200, body: "retry" } }
+            if room.answer.is_empty() { return status(409) }
+            status(204)
+        },
+        "reverse" => {
+            if !owner { return status(404) }
+            if reversed { return repeated(f[4] == room.offer) }
+            if room.answer.is_empty() { return status(409) }
+            // A delayed initial join may need its acknowledgement after the
+            // owner has already reversed. Keep only its envelope digest.
+            room.initial_offer_digest = digest(room.offer)
+            room.round = .Reversed
+            room.offer = f[4].clone()
+            room.answer = ""
+            store_room(room)
+        },
+        "next" => {
+            if !guest { return status(404) }
+            if reversed { return Reply { status: 200, body: room.offer.clone() } }
+            if room.answer.is_empty() { return status(409) }
+            status(204)
+        },
+        "close" => {
+            if !owner && !guest { return status(404) }
+            // Retain only a tombstone until the original expiry.
+            store_room(Room {
+                id: id.to_owned(), expires: room.expires, owner: "", public_key: "",
+                guest: "", guest_key: "", round: .Initial, offer: "", answer: "",
+            })
+        },
+        _ => status(400),
+    }
+}

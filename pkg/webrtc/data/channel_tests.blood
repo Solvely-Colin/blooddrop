@@ -1,0 +1,117 @@
+namespace webrtc.data
+
+priv fn limits() -> Limits {
+    Limits { send: 4, receive: 8, capacity: 12 }
+}
+
+priv fn options(ordered: bool) -> webrtc.dcep.Open {
+    webrtc.dcep.Open {
+        label: "drop", protocol: "blooddrop.v1", ordered: ordered,
+        priority: 256, reliability: .Reliable,
+    }
+}
+
+test "client and server can initiate on opposite parities" {
+    let streams: Vec<u16> = [0, 1, 65534, 65533]
+    for stream in streams {
+        let even = stream % 2 == 0
+        let a = Channel.new(if even { .Client } else { .Server }, stream, limits())?
+        let b = Channel.new(if even { .Server } else { .Client }, stream, limits())?
+        assert a.available() == 0
+        assert (try b.open(options(true))) is .Err(.InvalidStream)
+        let open = a.open(options(true))?
+        assert a.state() == .Connecting
+        assert (try a.open(options(true))) is .Err(.InvalidState)
+        let .Accepted(ack) = b.receive(50, true, open.view_of())? else { assert false; return }
+        assert b.state() == .Open
+        let .Some(config) = b.options() else { assert false; return }
+        assert config.label == "drop" && config.protocol == "blooddrop.v1"
+        assert a.receive(50, true, ack.view_of())? is .Acknowledged
+        assert a.state() == .Open
+        let delivery = a.reserve(.Binary, b"data")?
+        assert delivery.ppid == 53 && delivery.ordered && delivery.reliability == .Reliable
+        assert b.receive(delivery.ppid, delivery.ordered, delivery.payload)? is .Binary
+        assert (try b.receive(50, true, open.view_of())) is .Err(.Protocol)
+        assert b.state() == .Closing
+    }
+}
+
+test "unordered channel forces order until data overtakes ack" {
+    let c = Channel.new(.Client, 2, limits())?
+    let config = options(false)
+    config.reliability = .MaxRetransmits(3)
+    let _ = c.open(move config)?
+    assert c.reserve(.Text, b"hi")?.ordered
+    assert c.receive(53, false, b"x")? is .Binary
+    assert c.state() == .Open
+    let send = c.reserve(.Binary, b"y")?
+    assert !send.ordered && send.reliability == .MaxRetransmits(3)
+    assert c.receive(50, true, b"\x02")? is .Acknowledged
+    assert (try c.receive(50, true, b"\x02")) is .Err(.Protocol)
+    assert c.state() == .Closing
+}
+
+test "invalid open never yields an ack" {
+    let open = webrtc.dcep.encode(.Open(options(true)))?
+    let wrong = Channel.new(.Client, 0, limits())?
+    assert (try wrong.receive(50, true, open.view_of())) is .Err(.Protocol)
+    assert wrong.state() == .Closing
+    let bad = Channel.new(.Server, 0, limits())?
+    assert (try bad.receive(50, true, b"\x03")) is .Err(.Protocol)
+    assert bad.state() == .Closing
+    let unordered = Channel.new(.Server, 0, limits())?
+    assert (try unordered.receive(50, false, open.view_of())) is .Err(.Protocol)
+    let idle = Channel.new(.Server, 0, limits())?
+    assert (try idle.receive(53, true, b"x")) is .Err(.Protocol)
+    assert idle.state() == .Closing
+}
+
+test "empty messages use dedicated PPIDs and discard the received filler" {
+    let c = Channel.new(.Client, 0, limits())?
+    let _ = c.open(options(true))?
+    let text = c.reserve(.Text, b"")?
+    assert text.ppid == 56 && std.bytes.eq(text.payload, b"\x00")
+    let binary = c.reserve(.Binary, b"")?
+    assert binary.ppid == 57 && std.bytes.eq(binary.payload, b"\x00")
+    assert c.buffered() == 2
+    assert c.receive(56, true, b"ignored")? is .EmptyText
+    assert c.receive(57, true, b"\x00")? is .EmptyBinary
+    assert c.receive(51, true, b"abc")? is .Text
+    assert (try c.reserve(.Text, b"\xff")) is .Err(.InvalidText)
+    assert c.buffered() == 2
+    assert (try c.receive(51, true, b"\xff")) is .Err(.InvalidText)
+    assert c.state() == .Closing
+}
+
+test "protocol errors and excess input trigger reset" {
+    let tags: Vec<u32> = [50, 51, 52, 53, 54, 99]
+    for tag in tags {
+        let c = Channel.new(.Client, 0, limits())?
+        let _ = c.open(options(true))?
+        assert (try c.receive(tag, true, b"")) is .Err(.Protocol)
+        assert c.state() == .Closing
+    }
+    let a = Channel.new(.Client, 0, limits())?
+    let _ = a.open(options(true))?
+    assert (try a.receive(53, false, b"x")) is .Err(.Protocol)
+    let b = Channel.new(.Client, 0, limits())?
+    let _ = b.open(options(true))?
+    assert (try b.receive(53, true, b"123456789")) is .Err(.TooLarge)
+    assert b.state() == .Closing
+}
+
+test "close is idempotent and both resets must finish before disposal" {
+    let c = Channel.new(.Client, 0, limits())?
+    let _ = c.open(options(true))?
+    let _ = c.reserve(.Binary, b"abc")?
+    assert (try c.finish_reset()) is .Err(.InvalidState)
+    assert c.close()
+    assert !c.close()
+    assert c.available() == 0
+    assert (try c.reserve(.Binary, b"x")) is .Err(.InvalidState)
+    assert !c.release(1)?
+    c.finish_reset()?
+    assert c.state() == .Closed && c.buffered() == 0
+    assert !c.close()
+    assert (try c.receive(50, true, b"\x02")) is .Err(.InvalidState)
+}

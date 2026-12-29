@@ -1,0 +1,37 @@
+namespace stun
+
+/// XOR-MAPPED-ADDRESS, XOR-PEER-ADDRESS and XOR-RELAYED-ADDRESS share this encoding.
+pub fn Writer.address(mut w: Writer, tag: u16, addr: std.sys.SocketAddr) fails { Error } {
+    match addr {
+        .V4 { ip, port } => {
+            field(mut w, tag, 8)?
+            w.bytes.push_u16_be(1)
+            w.bytes.push_u16_be(port ^ 0x2112)
+            w.bytes.push_u32_be(ip.bits() ^ 0x2112a442)
+        },
+        .V6 { ip, port, .. } => {
+            field(mut w, tag, 20)?
+            w.bytes.push_u16_be(2)
+            w.bytes.push_u16_be(port ^ 0x2112)
+            let octets = ip.octets()
+            for i in 0..16 {
+                let byte = octets[i] ^ w.bytes[i + 4]
+                w.bytes.push(byte)
+            }
+        },
+    }
+}
+
+pub fn Packet.address(p: Packet, tag: u16) -> std.sys.SocketAddr fails { Error } {
+    let .Some(value) = p.attribute(tag) else { fail .MissingAttribute }
+    if value.len() < 4 { fail .InvalidAddress }
+    let port = std.bytes.load_u16_be(value, 2) ^ 0x2112
+    if value[1] == 1 && value.len() == 8 {
+        let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(value, 4) ^ 0x2112a442)
+        return std.sys.SocketAddr.v4(ip, port)
+    }
+    if value[1] != 2 || value.len() != 20 { fail .InvalidAddress }
+    let octets: [u8; 16] = [0; 16]
+    for i in 0..16 { octets[i] = value[i + 4] ^ p.bytes[i + 4] }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+}

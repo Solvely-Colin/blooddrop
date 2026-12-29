@@ -1,0 +1,24 @@
+Package {
+    name: "blooddrop"
+    entry: "blooddrop.inbox.main"
+    // Native descriptor-relative traversal rejects links in every component.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "blooddrop.flow" }
+        Dep { name: "blooddrop.rooms" }
+        Dep { name: "qr" }
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "tls.openssl", allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "blooddrop-signal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "dtls" }
+        Dep { name: "dtls.openssl", caps: [.Clock, .Random], allow_ffi: true }
+        Dep { name: "ice" }
+        Dep { name: "ice.io", caps: [.Net, .Random] }
+        Dep { name: "stun" }
+        Dep { name: "sctp" }
+        Dep { name: "webrtc.sdp" }
+        Dep { name: "webrtc.data" }
+        Dep { name: "webrtc.dcep" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

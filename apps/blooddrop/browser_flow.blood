@@ -1,0 +1,109 @@
+namespace blooddrop
+
+// The inbox and the peer-to-peer page share the same compiled flow policy,
+// bounded read-ahead, prefix scanner and channel backpressure.
+priv fn browser_flow(template: str) -> str {
+    template.replace("/*BROWSER_ENGINE*/", BROWSER_ENGINE)
+        .replace("/*DIRECT_CANDIDATES*/", DIRECT_CANDIDATES)
+        .replace("/*HEX*/", "hex=bytes=>Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('')")
+        .replace("/*FILE_SCAN*/", FILE_SCAN).replace("/*SEND_WINDOW*/", SEND_WINDOW)
+        .replace("/*HASH_PROVIDER*/", HASH_SCRIPT).replace("FLOW_BINARY", FLOW_WASM)
+}
+
+priv const DIRECT_CANDIDATES: str = r###"function candidateAllowed(line,mapped=internet){
+ const f=line.trim().split(/\s+/);
+ if(f.length<8||f[1]!=='1'||f[2].toLowerCase()!=='udp'||f[6]!=='typ'||!/^a=candidate:[a-z0-9+/]{1,32}$/i.test(f[0]))return false;
+ if(!/^[0-9]{1,5}$/.test(f[5])||Number(f[5])<1||Number(f[5])>65535)return false;
+ if(f[7]!=='host'&&!(mapped&&f[7]==='srflx'))return false;
+ if(!/^[a-f0-9:.]+$/i.test(f[4])&&!(f[7]==='host'&&/^[a-z0-9-]{1,63}\.local\.?$/i.test(f[4])))return false;
+ if(f.slice(8).some(x=>/^(typ|relay|tcp|tcptype)$/i.test(x)))return false;
+ try{
+  const c=new RTCIceCandidate({candidate:line.slice(2),sdpMid:'0'});
+  return c.type===f[7]&&c.protocol==='udp';
+ }catch{return false}
+}
+function udpOnly(sdp){
+ return sdp.split(/\r?\n/).filter(x=>x&&(!/^a=candidate:/i.test(x)||candidateAllowed(x))).join('\r\n')+'\r\n';
+}"###
+
+priv const BROWSER_ENGINE: str = r###"const engine=async()=>{
+ const binary=Uint8Array.from(atob('FLOW_BINARY'),ch=>ch.charCodeAt(0));
+ const module=await WebAssembly.instantiate(binary,{});
+ const e=module.instance.exports;
+ e.__wasm_call_ctors?.();
+ const p=e.blood_alloc(e.drop_size(),16)>>>0;
+ if(!p)throw Error();
+ let probe=0;
+ function oneWay(ms,pair){
+  if(!probe){
+   if(!pair)return false;
+   probe=e.blood_alloc(e.drop_checks_size(),16)>>>0;
+   if(!probe)return false;
+   e.drop_checks_reset(probe);
+  }
+  if(!pair){e.drop_checks_reset(probe);return false}
+  return !!e.drop_one_way(probe,ms,pair.requestsSent,pair.requestsReceived,pair.responsesSent);
+ }
+ return {wasm:e,oneWay,limit:e.drop_recovery_ms(),recover:e.drop_recovery,delay:e.drop_recovery_delay,
+         reset:n=>e.drop_init(p,BigInt(n)),ack:(n,s)=>e.drop_ack(p,BigInt(n),BigInt(s)),
+         allowance:(n,total,buffered)=>e.drop_allow(p,BigInt(n),BigInt(total),buffered)};
+};"###
+
+priv const FILE_SCAN: str = r###"// Keep one speculative read at most. An abandoned request must not reject
+// after its old connection has been replaced. Validate every length on use.
+function readWindow(file,at,end){
+ return file.slice(at,end).arrayBuffer().catch(()=>null);
+}
+async function scanFile(file,h,split,active,advance){
+ const next=at=>Math.min(at+1048576,at<split?split:file.size);
+ let at=0,end=next(0),pending=file.size?readWindow(file,0,end):null;
+ const started=performance.now();let yielded=started,reads=0;
+ while(pending){
+  const bytes=await pending;
+  if(!active())return false;
+  if(!bytes||bytes.byteLength!==end-at)throw Error('Short source read');
+  reads++;
+  at=end;end=next(at);
+  pending=at<file.size?readWindow(file,at,end):null;
+  h.update(new Uint8Array(bytes));
+  const now=performance.now();
+  if(!advance(at,now))return false;
+  if(pending&&!document.hidden&&now-yielded>=16){
+   if(globalThis.scheduler?.yield)await globalThis.scheduler.yield();
+   else await new Promise(done=>setTimeout(done,0));
+   if(!active())return false;
+   yielded=performance.now();
+  }
+ }
+ scanMs+=performance.now()-started;scanReads+=reads;
+ return true;
+}"###
+
+priv const SEND_WINDOW: str = r###" const maximum=Math.min(16352,pc.sctp?.maxMessageSize||16352);
+ const span=maximum*64;
+ let windowStart=offset,windowData=new Uint8Array(0),pending=null;
+ function read(at){
+  payloadReads++;
+  return readWindow(selected,at,Math.min(at+span,selected.size));
+ }
+ while(sent<selected.size){
+   if(inactive())return;
+   if(localPause||remotePause){await waitSender();continue}
+   const n=Math.min(maximum,flow.allowance(sent,selected.size,channel.bufferedAmount));
+   if(!n){await waitSender();continue}
+   const end=windowStart+windowData.length;
+   if(sent===end){
+     const bytes=await (pending??read(sent));
+     if(inactive())return;
+     if(!bytes||bytes.byteLength!==Math.min(span,selected.size-sent))throw Error('Short source read');
+     windowStart=sent;windowData=new Uint8Array(bytes);pending=null;
+     continue;
+   }
+   if(sent+n>end)throw Error('Unaligned read');
+   if(!pending&&end<selected.size&&end-sent<=span/2)pending=read(end);
+   try{channel.send(windowData.subarray(sent-windowStart,sent-windowStart+n))}
+   catch{lost('The connection was interrupted.',channel.readyState!=='open');return}
+   sent+=n;
+   peakBuffered=Math.max(peakBuffered,channel.bufferedAmount);
+   peakPending=Math.max(peakPending,sent-confirmed);
+ }"###

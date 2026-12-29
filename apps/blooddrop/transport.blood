@@ -1,0 +1,154 @@
+namespace blooddrop
+
+priv fn transmit(t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session, mut a: sctp.Association,
+    now: u64, burst: u64) -> bool
+    needs { std.sys.Net, dtls.openssl.Sys }
+    fails { std.sys.IoError, dtls.openssl.Error, ice.Error, sctp.Error } {
+    let emitted = false
+    // Service incoming SACKs between bursts instead of filling the UDP queue.
+    for i in 0..burst {
+        let .Some(packet) = a.poll(now)? else { break }
+        protect(t, fd, mut session, packet, now)?
+        emitted = true
+    }
+    emitted
+}
+
+priv fn direct_answer(host: ice.Candidate, fingerprint: dtls.Fingerprint) -> webrtc.sdp.Description
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let candidate = webrtc.sdp.Candidate {
+        foundation: "1", priority: host.priority, kind: .Host, address: .Numeric(host.address),
+    }
+    webrtc.sdp.Description {
+        session: ice.io.tie_breaker()? >> 1, mid: "0", setup: .Passive,
+        credentials: ice.io.credentials()?, fingerprint, candidates: [candidate], complete: true,
+    }
+}
+
+priv fn direct_transport(mode: Reach, host: ice.Candidate, answer: webrtc.sdp.Description, offer: webrtc.sdp.Description)
+    -> Transport needs { std.sys.Random } fails { std.os.Errno, ice.Error } {
+    let agent = ice.Agent.new(answer.credentials.clone(), offer.credentials.clone(), false, ice.io.tie_breaker()?)?
+    if mode == .Internet { seed_checks(mut agent, host, offer.candidates)? }
+    Transport { mode, local: host, agent: agent, epoch: now_ms(), wire: std.bytes.Bytes.with_capacity(65535),
+        plain: Vec.with_capacity<u8>(16384), timer: 1000 }
+}
+
+priv struct Transport {
+    priv mode: Reach
+    priv local: ice.Candidate
+    priv agent: ice.Agent
+    priv epoch: u64
+    priv wire: std.bytes.Bytes
+    priv plain: Vec<u8>
+    priv timer: u64
+    // Count only probes actually sent and checks verified by the ICE owner.
+    priv sent_checks: u64 = 0
+    priv accepted_checks: u64 = 0
+    priv accepted_replies: u64 = 0
+}
+
+priv fn flush(t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session, now: u64)
+    needs { dtls.openssl.Sys, std.sys.Net } fails { dtls.openssl.Error, std.sys.IoError, ice.Error } {
+    while session.poll()? is .Some(packet) {
+        let _ = ice.io.send_direct(t.agent, fd, packet, now)?
+    }
+}
+
+priv fn protect(t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session, packet: [u8], now: u64)
+    needs { dtls.openssl.Sys, std.sys.Net } fails { dtls.openssl.Error, std.sys.IoError, ice.Error } {
+    session.send(packet)?
+    flush(t, fd, mut session, now)?
+}
+
+/// One receive tick. Return true on progress and leave decrypted SCTP in plain.
+priv fn pump(mut t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session, now: u64)
+    -> bool needs { dtls.openssl.Sys, std.sys.Net, std.sys.Random }
+    fails { dtls.openssl.Error, std.sys.IoError, ice.Error, stun.Error, std.os.Errno, Failure } {
+    t.plain.clear()
+    if t.agent.deadline() is .Some(due) && due <= now {
+        if t.agent.poll(now, ice.io.transaction_id()?)? is .Some(probe) {
+            let _ = std.sys.Net.send_to(fd, probe.route.remote.address, probe.bytes)?
+            t.sent_checks += 1
+        }
+    }
+    if session.state() == .Connected {
+        if session.read()? is .Some(packet) {
+            t.plain.push_bytes(packet)
+            return true
+        }
+        if session.state() != .Connected { fail Failure.Disconnected }
+    }
+    if session.state() == .Handshaking && t.timer <= now {
+        session.tick()?
+        flush(t, fd, mut session, now)?
+        t.timer = now + (session.timeout_ms() ?? 1000)
+    }
+    t.wire.clear()
+    let info = match try std.sys.Net.recv_from(fd, mut t.wire, 65535) {
+        .Ok(meta) => meta,
+        .Err(e) => {
+            if e.kind is .WouldBlock { return false }
+            fail e
+        },
+    }
+    if info.len == 0 { return true }
+    if !admit(t.mode, t.local.address, info.addr) { return true }
+    let bytes = t.wire.view_of()
+    if bytes[0] <= 3 {
+        let .Ok(packet) = try stun.decode(bytes) else { return true }
+        if packet.kind == 1 {
+            let answer: Option<[u8]> = try t.agent.answer(t.local, info.addr, bytes, now)
+            if answer is .Some(reply) {
+                let _ = std.sys.Net.send_to(fd, info.addr, reply)?
+                t.accepted_checks += 1
+            }
+        } else {
+            // Ignore unrelated or unauthenticated responses without changing the selected route.
+            let response: Option<()> = try t.agent.accept(t.local.address, info.addr, bytes, now)
+            if response is .None { return true }
+            t.accepted_replies += 1
+        }
+        return true
+    }
+    let .Some(route) = t.agent.selected(now) else { return true }
+    if info.addr != route.remote.address || bytes[0] < 20 || bytes[0] > 63 || info.len > 18432 { return true }
+    session.receive(bytes)?
+    flush(t, fd, mut session, now)?
+    if session.state() == .Handshaking { t.timer = now + (session.timeout_ms() ?? 1000) }
+    true
+}
+
+priv fn handshake_stage(selected: bool, state: dtls.State) -> str {
+    if state == .Connected { return "SCTP" }
+    if selected { return "DTLS" }
+    "ICE"
+}
+
+priv fn establish(mut t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session, port: u16) -> sctp.Association
+    needs { dtls.openssl.Sys, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { dtls.openssl.Error, std.sys.IoError, ice.Error, stun.Error, std.os.Errno, Failure, sctp.Error } {
+    let seed = std.sys.Random.bytes(40)?
+    let endpoint = sctp.Endpoint { port: 5000, tag: std.bytes.load_u32_be(seed.view_of(), 0) | 1,
+        initial_tsn: std.bytes.load_u32_be(seed.view_of(), 4) }
+    let listener = sctp.Listener.new(endpoint, port, 1200, 256, false,
+        sctp.Features { streams: 1, partial: true, interleaving: true, reset: true }, seed.view_of()[8..40])?
+    loop {
+        let now = now_ms() - t.epoch
+        if now > (if t.mode == .Local || t.mode == .Inbox { 25000 } else { 120000 }) {
+            let stage = handshake_stage(t.agent.selected(now).is_some(), session.state())
+            std.sys.Stdio.eprintln("$stage timed out. ICE checks sent ${t.sent_checks}, answered ${t.accepted_checks}, replies received ${t.accepted_replies}.")
+            fail Failure.Timeout
+        }
+        if !pump(mut t, fd, mut session, now)? { pause(); continue }
+        if t.plain.len() < 16 { continue }
+        if session.payload_limit() < 1200 { fail Failure.Transfer }
+        if t.plain[12] == 1 {
+            let ack = listener.init(t.plain.view_of(), now)?
+            protect(t, fd, mut session, ack, now)?
+        } else if t.plain[12] == 10 {
+            let a = listener.accept(t.plain.view_of(), now)?
+            std.sys.Stdio.write_out("Direct DTLS session established.\n")?
+            return move a
+        }
+    }
+}

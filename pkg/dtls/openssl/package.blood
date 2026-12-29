@@ -1,0 +1,28 @@
+/// Trusted OpenSSL DTLS provider. Native code has full process privileges.
+Package {
+    name: "dtls.openssl"
+    caps: [.Random, .Clock]
+    deps: [Dep { name: "dtls" }]
+    ffi: Ffi {
+        symbols: [
+            "blood_dtls_new", "blood_dtls_free", "blood_dtls_start",
+            "blood_dtls_feed", "blood_dtls_take", "blood_dtls_write",
+            "blood_dtls_read", "blood_dtls_timeout", "blood_dtls_tick",
+            "blood_dtls_shutdown", "blood_dtls_limit",
+        ]
+        common: Link {
+            c_sources: ["dtls_shim.c"]
+            // OpenSSL allocation macros otherwise embed the absolute checkout path.
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-DOPENSSL_NO_FILENAMES"]
+        }
+        windows: Link {
+            include_dirs: ["target/openssl/include"]
+            lib_dirs: ["target/openssl/lib"]
+            libs: ["libssl", "libcrypto"]
+            // Standalone tools and hermetic tests can run without loading the DLLs until DTLS is used.
+            ld_flags: ["-Wl,/DELAYLOAD:libssl-3-x64.dll", "-Wl,/DELAYLOAD:libcrypto-3-x64.dll"]
+        }
+        linux: Link { libs: ["ssl", "crypto"] }
+        macos: Link { libs: ["ssl", "crypto"] }
+    }
+}

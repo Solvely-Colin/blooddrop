@@ -1,0 +1,116 @@
+namespace blooddrop.installer
+
+// Distribution artifact only. Put the complete payload inside a function
+// so an interrupted download cannot run a partial installer. Never download
+// code at install time or put a personal device key in the distribution.
+priv const INSTALL: str = r###"#!/usr/bin/env bash
+# BloodDrop Inbox for Linux amd64. Run as your own user.
+install_blooddrop_inbox() (
+  set -euo pipefail
+  umask 077
+  if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo 'This build requires Linux x86-64.' >&2
+    exit 1
+  fi
+  if [[ $EUID == 0 ]]; then
+    echo 'Run the installer as the user who will receive files, without sudo.' >&2
+    exit 1
+  fi
+  case "$#" in
+    0) ;;
+    1) [[ "$1" == --setup || "$1" == --pair ]] || { echo 'Usage: bash install.sh [--pair|--setup]' >&2; exit 2; } ;;
+    *) echo 'Usage: bash install.sh [--pair|--setup]' >&2; exit 2 ;;
+  esac
+  for tool in base64 sha256sum chmod mkdir mktemp mv rm cat rmdir; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install coreutils." >&2; exit 1; }
+  done
+  command -v flock >/dev/null || { echo 'Missing flock. Install util-linux.' >&2; exit 1; }
+  dir="$HOME/.local/bin"
+  dest="$dir/blooddrop-inbox"
+  owner="$dir/.blooddrop-inbox.sha256"
+  if [[ "$HOME" != /* || -L "$HOME/.local" || -L "$dir" || -L "$owner" || -L "$dest" ]]; then
+    echo 'Choose an absolute home with real directories and no linked install targets.' >&2
+    exit 1
+  fi
+  mkdir -p -- "$dir"
+  # Serialize the ownership check and both replacements. A process exit
+  # releases the directory lock without leaving a persistent lock file.
+  exec 9<"$dir"
+  flock -n 9 || { echo 'Could not lock the install directory. Retry when other installs finish.' >&2; exit 1; }
+  expected='INBOX_DIGEST  -'
+  fresh=1
+  if [[ -e "$dest" ]]; then
+    fresh=0
+    [[ -f "$dest" && -f "$owner" ]] || { echo "Existing unmanaged install at $dest. Leaving it untouched." >&2; exit 1; }
+    old=$(sha256sum <"$dest")
+    mapfile -t -n 3 pins <"$owner"
+    if [[ ${#pins[@]} == 2 && ${pins[1]} == "$expected" && ${pins[0]} =~ ^[0-9a-f]{64}'  -'$ ]]; then
+      # Only this exact release can finish its interrupted upgrade.
+      [[ "$old" == "${pins[0]}" || "$old" == "$expected" ]] || { echo 'Executable changed during upgrade. Leaving it untouched.' >&2; exit 1; }
+    elif [[ ${#pins[@]} != 1 || ${pins[0]} != "$old" ]]; then
+      echo 'Existing executable or install record changed. Leaving it untouched.' >&2
+      exit 1
+    fi
+  elif [[ -e "$owner" && ( ! -f "$owner" || "$(cat "$owner")" != "$expected" ) ]]; then
+    echo 'Unexpected install record without an executable. Leaving it untouched.' >&2
+    exit 1
+  fi
+  tmp=$(mktemp -d "$dir/.blooddrop.XXXXXXXX")
+  trap 'rm -f -- "$tmp/inbox" "$tmp/sum" "$tmp/transition"; rmdir -- "$tmp"' EXIT
+  base64 -d >"$tmp/inbox" <<'BLOODDROP_PAYLOAD'
+INBOX_BASE64
+BLOODDROP_PAYLOAD
+  sha256sum <"$tmp/inbox" >"$tmp/sum"
+  [[ "$(cat "$tmp/sum")" == "$expected" ]] || { echo 'Damaged payload. Installation stopped.' >&2; exit 1; }
+  chmod 0700 "$tmp/inbox"
+  "$tmp/inbox" --version || { echo 'Check Linux compatibility and OpenSSL 3. The previous version is untouched.' >&2; exit 1; }
+  if [[ "$fresh" == 1 ]]; then
+    mv -Tf -- "$tmp/sum" "$owner"
+  else
+    printf '%s\n%s\n' "$old" "$expected" >"$tmp/transition"
+    mv -Tf -- "$tmp/transition" "$owner"
+  fi
+  mv -Tf -- "$tmp/inbox" "$dest"
+  if [[ "$fresh" == 0 ]]; then mv -Tf -- "$tmp/sum" "$owner"; fi
+  exec 9<&-
+  printf 'Installed %s\n' "$dest"
+  if [[ "$#" == 1 && "$1" == --pair ]]; then
+    "$dest" pair
+    exit
+  fi
+  if [[ "$fresh" == 0 && "$#" == 0 ]]; then
+    echo 'Existing device keys, partial files and media were left in place. Restart the receiver to use the new build.'
+  elif [[ "$#" == 1 || -t 1 ]]; then
+    "$dest" setup
+  else
+    printf 'To set up a device in a private terminal, run %q setup\n' "$dest"
+  fi
+  printf 'Start the receiver with %q serve\n' "$dest"
+)
+install_blooddrop_inbox "$@"
+"###
+
+priv fn installer(bytes: [u8]) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    INSTALL.replace("INBOX_DIGEST", digest).replace("INBOX_BASE64", std.enc.base64_str(bytes, .Standard))
+}
+
+/// Produce a self-contained Bash distribution from the verified Linux ELF.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Usage: blooddrop-installer <linux-amd64-binary> > install.sh")
+            return 2
+        }
+        let input = std.sys.Fs.read_regular_bounded_nofollow(args[0], 32 * 1024 * 1024)?
+        let data = input.view_of()
+        if data.len() < 64 || !std.bytes.eq(data[..4], b"\x7fELF") || data[4] != 2 ||
+            data[5] != 1 || data[18] != 62 || data[19] != 0 {
+            std.sys.Stdio.eprintln("Expected a little-endian Linux x86-64 ELF.")
+            return 2
+        }
+        std.sys.Stdio.write_out(installer(data))?
+        0
+    }
+}

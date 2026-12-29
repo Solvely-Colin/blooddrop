@@ -1,0 +1,218 @@
+namespace ice
+
+priv fn credentials(first: bool) -> Credentials {
+    if first { Credentials { fragment: "left", password: "abcdefghijklmnopqrstuvwxy" } }
+    else { Credentials { fragment: "right", password: "ABCDEFGHIJKLMNOPQRSTUVWXYZ" } }
+}
+
+priv fn agent(first: bool, controlling: bool) -> Agent fails { Error } {
+    Agent.new(credentials(first), credentials(!first), controlling, if first { 100 } else { 25 })?
+}
+
+priv fn host(port: u16) -> Candidate {
+    Candidate.new(std.sys.SocketAddr.localhost(port), .Host, 65535)
+}
+
+priv fn relay(port: u16) -> Candidate {
+    Candidate.new(std.sys.SocketAddr.localhost(port), .Relay, 65535)
+}
+
+priv fn id(n: u32) -> stun.Id { stun.Id { high: 123, low: n } }
+
+priv fn exchange(mut left: Agent, mut right: Agent, now: u64, n: u32, direct: bool) fails { Error, stun.Error } {
+    let .Some(check) = left.poll(now, id(n))? else { fail Error.InvalidCheck }
+    assert check.route.direct() == direct
+    let local = check.route.local
+    let remote = check.route.remote
+    let reply = Vec.new<u8>()
+    reply.push_bytes(right.answer(remote, local.address, check.bytes, now)?)
+    left.accept(local.address, remote.address, reply.view_of(), now)?
+}
+
+test "host pair wins before relay even when relay arrived first" {
+    let a = agent(true, true)?
+    let b = agent(false, false)?
+    a.add(host(5000), relay(9000))?
+    a.add(host(5000), host(6000))?
+    b.add(host(6000), host(5000))?
+    exchange(mut a, mut b, 0, 1, true)?
+    exchange(mut b, mut a, 0, 2, true)?
+    assert a.selected(1) is .None && b.selected(1) is .None
+    assert a.deadline() == .Some(50)
+    exchange(mut a, mut b, 50, 3, true)?
+    let .Some(chosen) = a.selected(50) else { assert false; return }
+    assert chosen.direct() && chosen.remote.address == host(6000).address
+    assert b.selected(50) is .Some(_)
+    assert a.poll(51, id(4))? is .None
+    assert a.deadline() == .Some(4053)
+    exchange(mut a, mut b, 4053, 5, true)?
+    assert a.selected(34052) is .Some(_)
+    assert a.selected(34053) is .None
+    let expired: Option<Option<Outgoing>> = try a.poll(34053, id(6))
+    assert expired is .None
+}
+
+test "pending host nomination suppresses relay checks and retains transaction ID" {
+    let a = agent(true, true)?
+    let b = agent(false, false)?
+    a.add(host(5000), relay(9000))?
+    a.add(host(5000), host(6000))?
+    exchange(mut a, mut b, 0, 1, true)?
+    let .Some(nomination) = a.poll(50, id(2))? else { assert false; return }
+    assert stun.decode(nomination.bytes)?.attribute(0x25) is .Some(_)
+    assert a.poll(150, id(3))? is .None
+    let .Some(retry) = a.poll(550, id(4))? else { assert false; return }
+    assert retry.route.direct() && stun.decode(retry.bytes)?.id == id(2)
+}
+
+test "unresponsive host does not block relay selection" {
+    let a = agent(true, true)?
+    let b = agent(false, false)?
+    a.add(host(5000), relay(9000))?
+    a.add(host(5000), host(6000))?
+    b.add(relay(9000), host(5000))?
+    let .Some(first) = a.poll(0, id(1))? else { assert false; return }
+    assert first.route.direct()
+    assert a.poll(50, id(2))? is .None
+    assert a.deadline() == .Some(100)
+    exchange(mut a, mut b, 100, 3, false)?
+    exchange(mut b, mut a, 101, 4, false)?
+    exchange(mut a, mut b, 150, 5, false)?
+    let .Some(route) = a.selected(151) else { assert false; return }
+    assert !route.direct() && route.remote.kind == .Relay
+}
+
+test "role conflict and authenticated peer reflexive address" {
+    let a = agent(true, true)?
+    let b = agent(false, true)?
+    b.add(host(6000), host(5000))?
+    exchange(mut b, mut a, 0, 1, true)?
+    assert a.controlling() && !b.controlling()
+    exchange(mut b, mut a, 50, 2, true)?
+    assert a.pairs.len() == 1
+    assert a.pairs[0].route.remote.kind == .PeerReflexive
+    exchange(mut a, mut b, 51, 3, true)?
+    exchange(mut a, mut b, 101, 4, true)?
+    assert a.selected(101) is .Some(_) && b.selected(101) is .Some(_)
+}
+
+test "unknown source and wrong key cannot nominate or add a candidate" {
+    let a = agent(true, true)?
+    let b = agent(false, false)?
+    a.add(host(5000), host(6000))?
+    let .Some(check) = a.poll(0, id(1))? else { assert false; return }
+    let bad = credentials(false)
+    bad.password = "anotherDifferentPassword"
+    let other = Agent.new(move bad, credentials(true), false, 10)?
+    let denied: Option<[u8]> = try other.answer(host(6000), host(5000).address, check.bytes, 1)
+    assert denied is .None
+    assert other.pairs.len() == 0
+    let reply = Vec.new<u8>()
+    reply.push_bytes(b.answer(host(6000), host(5000).address, check.bytes, 1)?)
+    let wrong: Option<()> = try a.accept(host(5000).address, host(6001).address, reply.view_of(), 1)
+    assert wrong is .None
+    assert a.selected(1) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn direct_path(a: Agent, destination: std.sys.SocketAddr) {
+    for i in 0..10000 {
+        let .Some(route) = a.selected(100 + i) else { assert false; return }
+        assert route.remote.address == destination && route.direct()
+    }
+}
+
+test "the selected direct path needs no allocations or relay framing" {
+    let a = agent(true, true)?
+    let b = agent(false, false)?
+    a.add(host(5000), host(6000))?
+    exchange(mut a, mut b, 0, 1, true)?
+    exchange(mut b, mut a, 1, 2, true)?
+    exchange(mut a, mut b, 50, 3, true)?
+    direct_path(a, host(6000).address)
+}
+
+test "late authenticated peer after the first checklist timeout gets a fresh check" {
+    let a = agent(true, true)?
+    let b = agent(false, false)?
+    let mapped = Candidate.new(host(5000).address, .ServerReflexive, 65535)
+    b.add(host(6000), mapped)?
+    a.add(host(5000), host(6000))?
+    for i in 0..7 {
+        let .Some(due) = b.deadline() else { assert false; return }
+        assert b.poll(due, id(10))? is .Some(_)
+    }
+    assert b.poll(40000, id(11))? is .None
+    exchange(mut a, mut b, 50000, 12, true)?
+    exchange(mut b, mut a, 50001, 13, true)?
+    exchange(mut a, mut b, 50051, 14, true)?
+    assert a.selected(50052) is .Some(_) && b.selected(50052) is .Some(_)
+}
+
+test "an authenticated check interrupts ordinary backoff and preserves delayed success" {
+    let phone = agent(true, true)?
+    let inbox = agent(false, false)?
+    phone.add(host(5000), host(6000))?
+    inbox.add(host(6000), host(5000))?
+    for due in [0u64, 500, 1500, 3500] {
+        assert inbox.poll(due, id(1))? is .Some(_)
+    }
+    assert inbox.deadline() == .Some(7500)
+    // The browser has only now installed the answer. Its first authenticated
+    // request should trigger a reciprocal check while its mapping is open.
+    exchange(mut phone, mut inbox, 4100, 2, true)?
+    assert inbox.deadline() == .Some(4100)
+    let .Some(check) = inbox.poll(4100, id(3))? else { assert false; return }
+    assert stun.decode(check.bytes)?.id == id(3)
+    assert inbox.selected(4100) is .None
+    let late = stun.Writer.new()
+    late.start(0x101, id(1))?
+    late.address(0x20, host(6000).address)?
+    let reply = late.finish(credentials(true).password, true)?
+    let wrong: Option<()> = try inbox.accept(host(6000).address, host(5001).address, reply, 4101)
+    assert wrong is .None
+    inbox.accept(host(6000).address, host(5000).address, reply, 4102)?
+    exchange(mut phone, mut inbox, 4150, 4, true)?
+    assert inbox.selected(4151) is .Some(_)
+    let replay: Option<()> = try inbox.accept(host(6000).address, host(5000).address, reply, 4152)
+    assert replay is .None
+}
+
+test "triggered checks are paced and repeats do not continuously replace a check" {
+    let phone = agent(true, true)?
+    let inbox = agent(false, false)?
+    phone.add(host(5000), host(6000))?
+    inbox.add(host(6000), host(5000))?
+    assert inbox.poll(0, id(1))? is .Some(_)
+    let .Some(request) = phone.poll(1, id(2))? else { assert false; return }
+    let _ = inbox.answer(host(6000), host(5000).address, request.bytes, 1)?
+    assert inbox.deadline() == .Some(50)
+    assert inbox.poll(49, id(3))? is .None
+    assert inbox.poll(50, id(4))? is .Some(_)
+    let _ = inbox.answer(host(6000), host(5000).address, request.bytes, 51)?
+    assert inbox.deadline() == .Some(550)
+    let .Some(retry) = inbox.poll(550, id(5))? else { assert false; return }
+    assert stun.decode(retry.bytes)?.id == id(4)
+    assert inbox.selected(551) is .None
+}
+
+test "a superseded check cannot change roles or admit an expired response" {
+    let phone = agent(true, true)?
+    let inbox = agent(false, false)?
+    phone.add(host(5000), host(6000))?
+    inbox.add(host(6000), host(5000))?
+    assert inbox.poll(0, id(1))? is .Some(_)
+    exchange(mut phone, mut inbox, 100, 2, true)?
+    assert inbox.poll(100, id(3))? is .Some(_)
+    let writer = stun.Writer.new()
+    writer.start(0x111, id(1))?
+    writer.add(9, b"\x00\x00\x04\x57Role Conflict")?
+    let stale = writer.finish(credentials(true).password, true)?
+    let error: Option<()> = try inbox.accept(host(6000).address, host(5000).address, stale, 120)
+    assert error is .None && !inbox.controlling()
+    writer.start(0x101, id(1))?
+    writer.address(0x20, host(6000).address)?
+    let reply = writer.finish(credentials(true).password, true)?
+    let expired: Option<()> = try inbox.accept(host(6000).address, host(5000).address, reply, 39500)
+    assert expired is .None && inbox.selected(39500) is .None
+}

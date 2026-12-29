@@ -1,0 +1,198 @@
+namespace webrtc.sdp
+
+@derive(Copy, Eq)
+pub enum Error {
+    Syntax
+    Duplicate
+    Missing
+    Unsupported
+    Fingerprint
+    Credentials
+    Candidate
+    Role
+    Limit
+}
+
+@derive(Copy, Eq)
+pub enum Setup {
+    ActPass
+    Active
+    Passive
+}
+
+pub struct Description {
+    pub session: u64
+    pub version: u64 = 0
+    pub mid: str
+    pub setup: Setup
+    pub fingerprint: dtls.Fingerprint
+    pub credentials: ice.Credentials
+    pub port: u16 = 5000
+    pub max_message_size: u64 = 65536
+    pub trickle: bool = false
+    pub complete: bool = false
+    pub candidates: Vec<Candidate>
+}
+
+priv fn decimal(value: str, maximum: u64) -> u64 fails { Error } {
+    if value.len() == 0 || value.len() > 20 { fail .Syntax }
+    for i in 0..value.len() {
+        if value.byte(i) < 48 || value.byte(i) > 57 { fail .Syntax }
+    }
+    let n: Option<u64> = try std.num.parse_u64(value)
+    let .Some(number) = n else { fail .Limit }
+    if number > maximum { fail .Limit }
+    number
+}
+
+priv fn printable(line: str) -> bool {
+    for i in 0..line.len() {
+        if line.byte(i) < 32 || line.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn validate(d: Description) fails { Error } {
+    if !token(d.mid, false) || d.port == 0 || d.session > 0x7fffffffffffffff { fail .Syntax }
+    if !d.credentials.valid() { fail .Credentials }
+    if d.candidates.len() > 100 { fail .Limit }
+}
+
+/// A single BUNDLE data m-line. The ICE role does not determine the DTLS role.
+pub fn Description.text(d: Description) -> str fails { Error } {
+    validate(d)?
+    let role = match d.setup { .ActPass => "actpass", .Active => "active", .Passive => "passive" }
+    let out = "v=0\r\no=- ${d.session} ${d.version} IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+    out.push("a=group:BUNDLE ${d.mid}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    out.push("c=IN IP4 0.0.0.0\r\na=mid:${d.mid}\r\n")
+    out.push("a=ice-ufrag:${d.credentials.fragment}\r\na=ice-pwd:${d.credentials.password}\r\n")
+    if d.trickle { out.push("a=ice-options:trickle\r\n") }
+    out.push("a=fingerprint:sha-256 ${d.fingerprint.text()}\r\na=setup:$role\r\n")
+    out.push("a=sctp-port:${d.port}\r\na=max-message-size:${d.max_message_size}\r\n")
+    for candidate in d.candidates {
+        let value = candidate.text()?
+        out.push("a=candidate:$value\r\n")
+    }
+    if d.complete { out.push("a=end-of-candidates\r\n") }
+    out
+}
+
+/// Resolve a fresh offer/answer exchange to the local DTLS role.
+pub fn Description.role(local: Description, remote: Description) -> dtls.Role fails { Error } {
+    validate(local)?
+    validate(remote)?
+    if local.mid != remote.mid || local.fingerprint == remote.fingerprint { fail .Role }
+    match local.setup {
+        .ActPass => match remote.setup {
+            .Active => .Server,
+            .Passive => .Client,
+            .ActPass => fail .Role,
+        },
+        .Passive => if remote.setup == .ActPass { .Server } else { fail .Role },
+        .Active => if remote.setup == .ActPass { .Client } else { fail .Role },
+    }
+}
+
+/// An advertised zero removes the peer's limit. The local memory cap always applies.
+pub fn Description.send_limit(remote: Description, local_cap: u64) -> u64 {
+    if remote.max_message_size == 0 { local_cap }
+    else { std.num.min(remote.max_message_size, local_cap) }
+}
+
+pub fn parse(text: str) -> Description fails { Error } {
+    if text.len() > 65536 { fail .Limit }
+    let lines = text.lines()
+    if lines.len() < 5 || lines.len() > 512 || lines[0] != "v=0" ||
+        !lines[1].starts_with("o=") || !lines[2].starts_with("s=") { fail .Syntax }
+    let origin = lines[1].split(" ")
+    if origin.len() != 6 || origin[3] != "IN" || (origin[4] != "IP4" && origin[4] != "IP6") { fail .Syntax }
+    let session = decimal(origin[1], 0x7fffffffffffffff)?
+    let version = decimal(origin[2], std.u64.MAX)?
+    let media = false
+    let timing = false
+    let mid: Option<str> = .None
+    let bundle: Option<str> = .None
+    let fragment: Option<str> = .None
+    let password: Option<str> = .None
+    let fingerprint: Option<dtls.Fingerprint> = .None
+    let setup: Option<Setup> = .None
+    let port: Option<u16> = .None
+    let maximum: Option<u64> = .None
+    let candidates = Vec.new<Candidate>()
+    let complete = false
+    let trickle = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.len() < 2 || line.len() > 2048 || line.byte(1) != 61 || !printable(line) { fail .Syntax }
+        if i < 3 { continue }
+        if line.starts_with("m=") {
+            if media || !timing { fail .Unsupported }
+            let f = line.split(" ")
+            if f.len() != 4 || f[0] != "m=application" || f[2] != "UDP/DTLS/SCTP" ||
+                f[3] != "webrtc-datachannel" || decimal(f[1], 65535)? == 0 { fail .Unsupported }
+            media = true
+        } else if line.starts_with("t=") {
+            if timing || media || line != "t=0 0" { fail .Syntax }
+            timing = true
+        } else if line.starts_with("a=group:") {
+            if media || bundle.is_some() || !line.starts_with("a=group:BUNDLE ") { fail .Unsupported }
+            bundle = .Some(line[15..line.len()].clone())
+        } else if line.starts_with("a=mid:") {
+            if !media || mid.is_some() { fail .Duplicate }
+            mid = .Some(line[6..line.len()].clone())
+        } else if line.starts_with("a=ice-ufrag:") {
+            if fragment.is_some() { fail .Duplicate }
+            fragment = .Some(line[12..line.len()].clone())
+        } else if line.starts_with("a=ice-pwd:") {
+            if password.is_some() { fail .Duplicate }
+            password = .Some(line[10..line.len()].clone())
+        } else if line.starts_with("a=ice-options:") {
+            let options = line[14..line.len()].clone().split(" ")
+            for option in options { if option == "trickle" { trickle = true } }
+        } else if line.starts_with("a=fingerprint:") {
+            if fingerprint.is_some() { fail .Duplicate }
+            if !line.starts_with("a=fingerprint:sha-256 ") && !line.starts_with("a=fingerprint:SHA-256 ") {
+                fail .Fingerprint
+            }
+            let .Ok(pin) = try dtls.Fingerprint.parse(line[22..line.len()]) else { fail .Fingerprint }
+            fingerprint = .Some(pin)
+        } else if line.starts_with("a=setup:") {
+            if setup.is_some() { fail .Duplicate }
+            setup = .Some(match line[8..line.len()] {
+                "actpass" => .ActPass,
+                "active" => .Active,
+                "passive" => .Passive,
+                _ => fail .Role,
+            })
+        } else if line.starts_with("a=sctp-port:") {
+            if !media || port.is_some() { fail .Duplicate }
+            port = .Some(decimal(line[12..line.len()], 65535)?.to_u16())
+        } else if line.starts_with("a=max-message-size:") {
+            if !media || maximum.is_some() { fail .Duplicate }
+            maximum = .Some(decimal(line[19..line.len()], std.u64.MAX)?)
+        } else if line.starts_with("a=candidate:") {
+            if !media || complete || candidates.len() >= 100 { fail .Candidate }
+            candidates.push(Candidate.parse(line[12..line.len()].clone())?)
+        } else if line == "a=end-of-candidates" {
+            if !media || complete { fail .Duplicate }
+            complete = true
+        } else if line.starts_with("a=sctpmap:") || line == "a=inactive" || line == "a=ice-lite" ||
+            line.starts_with("v=") || line.starts_with("o=") || line.starts_with("s=") {
+            fail .Unsupported
+        }
+    }
+    let .Some(name) = move mid else { fail .Missing }
+    if bundle is .Some(value) && value != name { fail .Syntax }
+    let .Some(user) = move fragment else { fail .Missing }
+    let .Some(secret) = move password else { fail .Missing }
+    let .Some(pin) = fingerprint else { fail .Missing }
+    let .Some(role) = setup else { fail .Missing }
+    let .Some(sctp_port) = port else { fail .Missing }
+    let d = Description {
+        session: session, version: version, mid: name, setup: role, fingerprint: pin,
+        credentials: ice.Credentials { fragment: user, password: secret }, port: sctp_port,
+        max_message_size: maximum ?? 65536, trickle: trickle, complete: complete, candidates: candidates,
+    }
+    validate(d)?
+    d
+}

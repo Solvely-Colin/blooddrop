@@ -1,0 +1,347 @@
+namespace blooddrop
+
+priv const PRO_TOOLS_MARKUP: str = r###"
+<div class="proChoices">
+ <button type="button" id="proNote" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3m-8-3v16m-4 0h8"/></svg>Text or link</button>
+ <button type="button" id="proPresets" aria-haspopup="dialog" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4Z"/></svg>Presets</button>
+ <!--SHORTCUT_BUTTON-->
+ <small>Or paste an image</small>
+</div>
+<dialog id="proDialog" aria-labelledby="proHeading">
+ <h2 id="proHeading" tabindex="-1" autofocus></h2>
+ <section id="proCompose" hidden>
+  <label id="proTextLabel">Text or link
+   <textarea id="proText" rows="5" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Write a note or paste a link"></textarea>
+  </label>
+  <div id="proImage" hidden>
+   <img id="proPreview" alt="Preview of the pasted image">
+   <div class="actions" id="proBrowse" hidden>
+    <button type="button" class="soft" id="proPrev">Previous</button><small id="proPosition" aria-live="polite"></small>
+    <button type="button" class="soft" id="proNext">Next</button>
+   </div>
+  </div>
+  <label>File name<span class="proName"><input id="proStem" type="text" maxlength="255" autocomplete="off" spellcheck="false"><span id="proSuffix"></span></span></label>
+  <p id="proHint"></p>
+  <button type="button" class="primary" id="proReview">Review in queue</button>
+ </section>
+ <section id="proLibrary" hidden>
+  <p>Save a selection in this browser. Open it again to review the current files before pairing.</p>
+  <div class="actions">
+   <button type="button" class="soft" id="proPickFiles"><svg class="icon" aria-hidden="true"><use href="#doc"/></svg>Pick files</button>
+   <button type="button" class="soft" id="proPickFolder"><svg class="icon" aria-hidden="true"><use href="#folderIcon"/></svg>Pick folder</button>
+  </div>
+  <ul id="proList" aria-label="Saved presets"></ul>
+  <button type="button" class="quiet" id="proClear" hidden>Clear presets</button>
+ </section>
+ <section id="proEdit" hidden>
+  <p id="proSelection"></p>
+  <label>Selection name<input id="proLabel" type="text" maxlength="80" autocomplete="off" spellcheck="false"></label>
+  <p>Only the name and access handles are saved on this device. No files are copied.</p>
+  <div class="actions"><button type="button" class="primary" id="proSave">Save selection</button><button type="button" class="quiet" id="proBack">Back</button></div>
+ </section>
+ <p id="proStatus" role="status" hidden></p>
+ <div class="actions"><button type="button" class="primary" id="proGrant" hidden>Allow read access</button>
+ <button type="button" class="quiet" id="proClose">Cancel</button></div>
+</dialog>
+"###
+
+priv const PRO_TOOLS_STYLE: str = r###"
+#proTools .proChoices{display:flex;align-items:center;gap:2px 10px;flex-wrap:wrap;margin:4px 0 0}
+#proTools .proChoices button{padding:8px 5px;color:var(--red);font-size:15px;gap:5px}
+#proTools .proChoices .icon{width:18px;height:18px}
+@media(hover:hover) and (pointer:fine){#proTools .proChoices button:hover{background:var(--tint)}}
+#proDialog{text-align:left}
+#proDialog label{display:block;font-weight:650;margin:12px 0 5px}
+#proDialog :is(input,textarea){min-width:0;display:block;width:100%;margin-top:5px;font:400 16px/1.45 Bricolage,'Segoe UI',system-ui,sans-serif;color:var(--ink);background:var(--paper);border:1px solid var(--rule);border-radius:11px;padding:11px}
+#proDialog textarea{resize:vertical;min-height:7em;max-height:38dvh}
+#proDialog .proName{display:flex;align-items:center;gap:7px;color:var(--muted)}
+#proDialog :is(p,strong){overflow-wrap:anywhere}
+#proDialog p{font-size:15px;margin:12px 0}
+#proStatus{color:var(--red)}
+#proPreview{display:block;max-width:100%;max-height:32dvh;object-fit:contain;margin:auto;border-radius:12px}
+#proBrowse{justify-content:space-between}
+#proList{list-style:none;padding:0;margin:18px 0 0}
+#proList li{padding:12px 0 6px;border-top:1px solid var(--rule)}
+#proList .actions{margin:5px 0 0;gap:4px}
+#proList button{font-size:14px;min-height:44px;padding:8px 12px}
+@media(max-width:820px){#proTools .proChoices{justify-content:center}}
+"###
+
+/// Local sources only. Every handoff goes through the ordinary queue review.
+priv const PRO_TOOLS: str = r###"
+if(sender){
+ const dialog=el('proDialog'),signal=scope.signal;
+ const available=()=>!dead&&phase==='idle'&&flow&&toolsAllowed();
+ const on=(id,action)=>el(id).addEventListener('click',action,{signal});
+ const formats=new Map([['image/png','.png'],['image/jpeg','.jpg'],['image/webp','.webp'],['image/gif','.gif']]);
+ let session=null;
+ function status(text=''){
+  el('proStatus').textContent=text;el('proStatus').hidden=!text;
+ }
+ function section(id,title){
+  for(const name of ['proCompose','proEdit','proLibrary'])el(name).hidden=name!==id;
+  el('proHeading').textContent=title;status();
+ }
+ function releasePreview(){
+  el('proPreview').removeAttribute('src');
+  if(session?.url)URL.revokeObjectURL(session.url);
+ }
+ function closeTools(){
+  if(!session)return;
+  releasePreview();
+  const s=session;session=null;
+  s.reject?.();
+  try{s.transaction?.abort()}catch{}
+  s.db?.close();
+  if(dialog.open)dialog.close();
+  el('proList').replaceChildren();
+  for(const id of ['proText','proLabel','proStem'])el(id).value='';
+  el('proSelection').textContent='';hide('proGrant');status();
+  collecting=false;
+ }
+ function begin(view,heading){
+  if(!available()||collecting||session||root.querySelector('dialog[open]'))return;
+  section(view,heading);
+  dialog.showModal();
+  collecting=true;session={};
+  return session;
+ }
+ function current(s){return session===s&&dialog.open&&available()}
+ function check(s){if(!current(s))throw new DOMException('Cancelled','AbortError')}
+ function review(items){
+  if(!session||!current(session))return;
+  collecting=false;
+  try{draft(items)}
+  catch{collecting=true;status('Check the file names for duplicates, unsupported characters or long paths.');return}
+  closeTools();el('sendQueue').focus();
+ }
+ on('proClose',closeTools);
+ dialog.addEventListener('cancel',e=>{e.preventDefault();closeTools()},{signal});
+ signal.addEventListener('abort',closeTools,{once:true});
+
+ // Only inspect data supplied in this paste gesture. Links stay plain text.
+ function preview(index){
+  const s=session,item=s.items[index];
+  releasePreview();s.index=index;
+  el('proStem').value=item.stem;el('proSuffix').textContent=item.suffix;
+  if(item.file){
+   s.url=URL.createObjectURL(item.file);el('proPreview').src=s.url;
+   el('proPosition').textContent=(index+1)+' of '+s.items.length;
+   el('proPrev').disabled=index===0;el('proNext').disabled=index===s.items.length-1;
+  }
+  status();
+ }
+ function compose(text,images=[],existing=null){
+  const image=images.length>0;
+  const heading=image?(images.length===1?'Pasted image':'Pasted images'):'Text or link';
+  const s=existing||begin('proCompose',heading);if(!s)return;
+  if(existing)section('proCompose',heading);
+  el('proImage').hidden=!image;el('proTextLabel').hidden=image;
+  el('proBrowse').hidden=images.length<2;
+  el('proHint').textContent=image?'Review the original images before pairing. They may include metadata.':'Links stay as text. You can also paste an image into an empty note.';
+  el('proText').value=text;
+  s.items=image?images.map((file,i)=>({file,stem:'Image '+(i+1),suffix:formats.get(file.type)})):[{stem:'Note',suffix:'.txt'}];
+  preview(0);el(image?'proStem':'proText').focus();
+ }
+ on('proNote',()=>compose(''));
+ window.addEventListener('paste',event=>{
+  if(event.defaultPrevented||!available())return;
+  const blank=session?.items&&event.target===el('proText')&&!el('proText').value;
+  if(!blank&&(collecting||root.querySelector('dialog[open]')||
+     event.target.closest?.('input,textarea,[contenteditable]')))return;
+  const data=event.clipboardData;if(!data)return;
+  const files=Array.from(data.files||[]);
+  if(!files.length)for(const item of data.items||[]){
+   if(item.kind==='file'&&item.type.startsWith('image/')){
+    const file=item.getAsFile();if(file)files.push(file);
+   }
+  }
+  if(files.length){
+   if(files.length>limit(0)||files.some(f=>!formats.has(f.type))){
+    (blank?status:warn)('Paste PNG, JPEG, WebP or GIF images, or use Choose files.');return;
+   }
+   event.preventDefault();compose('',files,blank?session:null);return;
+  }
+  if(blank)return;
+  const text=data.getData('text/plain');
+  if(text.trim()){event.preventDefault();compose(text)}
+ },{signal});
+ el('proStem').addEventListener('input',()=>{
+  if(session?.items)session.items[session.index].stem=el('proStem').value;
+ },{signal});
+ on('proPrev',()=>preview(session.index-1));
+ on('proNext',()=>preview(session.index+1));
+ on('proReview',()=>{
+  const s=session;if(!s||!current(s))return;
+  const text=el('proText').value;
+  if(!s.items[0].file&&!text.trim()){status('Write some text or paste a link first.');return}
+  const missing=s.items.findIndex(x=>!x.stem.trim());
+  if(missing!==-1){preview(missing);status('Enter a file name.');el('proStem').focus();return}
+  try{
+   const items=s.items.map(item=>{
+    const name=item.stem.trim()+item.suffix;
+    if(/[\\/]/.test(name))throw Error();
+    const file=new File([item.file||text],name,{type:item.file?.type||'text/plain;charset=utf-8'});
+    return queueEntry(name,file.size,file);
+   });
+   review(items);
+  }catch{status('Use a file name without folder separators.')}
+ });
+
+ // The name index lists presets without opening a file or loading its handles.
+ const canFiles=typeof window.showOpenFilePicker==='function';
+ const canFolder=typeof window.showDirectoryPicker==='function';
+ el('proPresets').hidden=!('indexedDB' in window)||!(canFiles||canFolder);
+ el('proPickFiles').hidden=!canFiles;el('proPickFolder').hidden=!canFolder;
+ function openLibrary(s){
+  return new Promise((resolve,reject)=>{
+   const request=indexedDB.open('blooddrop-presets',1);
+   request.onupgradeneeded=()=>{
+    const store=request.result.createObjectStore('picks',{keyPath:'id',autoIncrement:true});
+    store.createIndex('name','name',{unique:true});
+   };
+   request.onerror=()=>reject(request.error);
+   request.onblocked=()=>{if(current(s))status('Close other BloodDrop tabs to open saved picks.')};
+   request.onsuccess=()=>{
+    const db=request.result;
+    if(!current(s)){db.close();reject();return}
+    db.onversionchange=()=>db.close();s.db=db;resolve();
+   };
+  });
+ }
+ function store(s,mode,operation){
+  check(s);
+  return new Promise((resolve,reject)=>{
+   const tx=s.transaction=s.db.transaction('picks',mode);
+   tx.oncomplete=()=>{s.transaction=null;resolve(request?.result)};
+   tx.onabort=()=>{s.transaction=null;reject(tx.error)};
+   const request=operation(tx.objectStore('picks'));
+  });
+ }
+ function busy(value){
+  for(const button of dialog.querySelectorAll('#proLibrary button,#proEdit button'))button.disabled=value||!session?.db;
+ }
+ async function act(action){
+  const s=session;if(!s||!current(s)||s.busy)return;
+  s.busy=true;busy(true);status();
+  try{await action(s)}
+  catch(error){
+   if(session!==s)return;
+   if(!available()){closeTools();return}
+   if(error?.name==='AbortError')status();
+   else if(error?.name==='ConstraintError')status('Choose a different name. That selection already exists.');
+   else if(error?.name==='NotAllowedError'||error?.name==='NotFoundError')
+    status('Could not read the selection. Allow access or pick the files again.');
+   else status('Could not open or save this selection. Check browser permissions, file names and queue limits.');
+  }finally{if(session===s){s.busy=false;busy(false)}}
+ }
+ async function library(s){
+  s.edit=null;section('proLibrary','Saved presets');
+  const list=el('proList');list.replaceChildren();hide('proClear');
+  const rows=[];
+  await store(s,'readonly',db=>{
+   const request=db.index('name').openKeyCursor();
+   request.onsuccess=()=>{
+    const cursor=request.result;
+    if(cursor){rows.push([cursor.primaryKey,cursor.key]);cursor.continue()}
+   };
+  });
+  check(s);
+  for(const [id,name] of rows){
+   const item=document.createElement('li'),label=document.createElement('strong'),actions=document.createElement('div');
+   label.textContent=name;actions.className='actions';
+   for(const action of ['Open','Rename','Delete']){
+    const button=document.createElement('button');
+    button.type='button';button.className=action==='Open'?'soft':'quiet';button.textContent=action;
+    button.setAttribute('aria-label',action+' '+name);
+    button.dataset.id=id;button.dataset.action=action;
+    actions.append(button);
+   }
+   item.append(label,actions);list.append(item);
+  }
+  el('proClear').hidden=!rows.length;
+  el('proHeading').focus();
+ }
+ function edit(s,pick){
+  s.edit=pick;
+  section('proEdit',pick.id?'Rename selection':'Name this selection');
+  el('proSelection').textContent=pick.handles.length===1?pick.handles[0].name:fileCount(pick.handles.length);
+  el('proLabel').value=pick.name;el('proLabel').select();
+ }
+ on('proPresets',()=>{
+  if(!begin('proLibrary','Saved presets'))return;
+  act(async s=>{await openLibrary(s);await library(s)});
+ });
+ on('proPickFiles',()=>act(async s=>{
+  const handles=await window.showOpenFilePicker({multiple:true});
+  check(s);
+  if(!handles.length||handles.length>limit(0))throw Error();
+  edit(s,{name:'',handles});
+ }));
+ on('proPickFolder',()=>act(async s=>{
+  const folder=await window.showDirectoryPicker({mode:'read'});
+  check(s);edit(s,{name:folder.name.slice(0,80),handles:[folder]});
+ }));
+ on('proBack',()=>act(library));
+ on('proSave',()=>act(async s=>{
+  const name=el('proLabel').value.trim();
+  if(!name||/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(name)){
+   status('Give this selection a readable name.');return;
+  }
+  const {id,handles}=s.edit;
+  await store(s,'readwrite',db=>{
+   if(!id)return db.add({name,handles});
+   const row=db.get(id);
+   row.onsuccess=()=>{
+    if(!row.result){db.transaction.abort();return}
+    db.put({...row.result,name});
+   };
+  });
+  check(s);await library(s);
+ }));
+ on('proClear',()=>act(async s=>{
+  if(!confirm('Clear all presets in this browser? Your files will stay on disk.'))return;
+  await store(s,'readwrite',db=>db.clear());check(s);await library(s);
+ }));
+ on('proList',event=>{
+  const button=event.target.closest('button[data-id]');if(!button)return;
+  act(async s=>{
+   const id=Number(button.dataset.id),action=button.dataset.action;
+   if(action==='Delete'){
+    if(!confirm('Remove this preset? Your files will stay on disk.'))return;
+    await store(s,'readwrite',db=>db.delete(id));check(s);await library(s);return;
+   }
+   const pick=await store(s,'readonly',db=>db.get(id));
+   check(s);
+   if(!pick){await library(s);status('That selection has already been removed.');return}
+   if(action==='Rename'){edit(s,pick);return}
+   if(action==='Open')await reopen(s,pick.handles);
+  });
+ });
+
+ // A browser can require a fresh user gesture for each saved handle.
+ async function access(s,handle){
+  const permission=await handle.queryPermission({mode:'read'});
+  check(s);
+  if(permission==='granted')return;
+  status('Allow BloodDrop to read “'+handle.name+'” for this review.');
+  show('proGrant');el('proGrant').focus();
+  await new Promise((resolve,reject)=>{
+   s.reject=reject;
+   s.grant=()=>handle.requestPermission({mode:'read'}).then(resolve,reject);
+  }).then(result=>{if(result!=='granted')throw new DOMException('Access denied','NotAllowedError')});
+  check(s);
+ }
+ on('proGrant',()=>{
+  const s=session;if(!s||!current(s)||!s.grant)return;
+  const grant=s.grant;s.grant=null;hide('proGrant');grant();
+ });
+ async function reopen(s,handles){
+  const items=await collectEntries(handles,()=>check(s),async handle=>{
+   await access(s,handle);check(s);status('Reading the current selection…');
+  },count=>status('Reading '+fileCount(count)+'…'));
+  if(!items.length){status('This selection has no files.');return}
+  review(items);
+ }
+}
+"###

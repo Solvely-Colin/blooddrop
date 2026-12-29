@@ -1,0 +1,34 @@
+namespace blooddrop.web
+
+/// One deadline covers waiting for the network, signaling and both ICE attempts.
+@export("drop_recovery_ms")
+pub fn recovery_ms() -> u32 { 120000 }
+
+/// Use one-based recovery epochs per accepted transfer and attempts per epoch.
+/// Measure elapsed time from the start of the epoch, including offline time.
+/// Return 0 to stop, 1 to wait for availability, or 2 to request now.
+@export("drop_recovery")
+pub fn recovery(epoch: u32, attempt: u32, elapsed_ms: u32, available: u32) -> u32 {
+    if epoch == 0 || epoch > 3 || attempt == 0 || attempt > 2 || elapsed_ms >= recovery_ms() {
+        return 0
+    }
+    match available {
+        0 => 1,
+        1 => 2,
+        _ => 0,
+    }
+}
+
+/// Milliseconds before retrying a transient request or waiting for room creation.
+/// The browser rechecks the epoch deadline after waking.
+@export("drop_recovery_delay")
+pub fn recovery_delay(failures: u32) -> u32 {
+    match failures {
+        0 => 0,
+        1 => 250,
+        2 => 500,
+        3 => 1000,
+        4 => 2000,
+        _ => 3000,
+    }
+}

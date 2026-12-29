@@ -1,0 +1,64 @@
+namespace qr
+
+test "terminal rejects empty, nonprintable and oversized inputs" {
+    assert (try terminal("")) is .Err(.Empty)
+    assert (try terminal(std.text.repeat("a", 135))) is .Err(.TooLong)
+    for input in ["a\nb", "a\tb", "\x1b[0m", "\x7f", "café"] {
+        assert (try terminal(input)) is .Err(.NonPrintable)
+    }
+}
+
+test "version six reserves exactly seven bits after its 172 codewords" {
+    let cells = [0u8; 1681]
+    patterns(mut cells)
+    put_format(mut cells, 0)
+    let free: u64 = 0
+    for i in 0..cells.len() { if cells[i] == 0 { free += 1 } }
+    assert free == 172 * 8 + 7
+    assert format_bits(0, 0) == 0x5412
+    assert format_bits(1, 0) == 0x77c4
+}
+
+// Independent qr 0.7.2 byte-mode matrices, with no border. Hash one byte
+// per module in row order (white = 0, black = 1). The masks are 2, 3, 0, 0.
+test "version six matches reference matrices across both correction levels" {
+    let token = std.text.repeat("0123456789abcdef", 4)
+    for (text, expected) in [
+        ("https://example.test/inbox/#v1.$token", "ca2acca3bbb5bd39754012871cf019507eeeaa429fa0ff340f1aafac050c1799"),
+        (std.text.repeat("x", 106), "060daf242d4025e976bcbc8642f9766ea2b13001d66fe19b78fc70b8c7b94f2f"),
+        (std.text.repeat("x", 107), "a88bbefbbdb7a7db500e095c1b9100114ba95a328ab0a79325fa7941b47388cc"),
+        (std.text.repeat("y", 134), "bac6e886183ec6ee9ec3038e977622cee1d64c766154bdd36b459b7bb73f7ed4"),
+    ] {
+        let cells = [0u8; 1681]
+        encode(text, mut cells)?
+        for i in 0..cells.len() { cells[i] &= 1 }
+        assert std.enc.hex_32(std.crypto.sha256(cells)) == expected
+    }
+}
+
+test "terminal draws paired rows with a white margin and resets each line" {
+    let text = "https://example.test/"
+    let rendered = terminal(text)?
+    assert !rendered.contains(text)
+    assert rendered.ends_with("\x1b[0m\n")
+    let rows = rendered.lines()
+    assert rows.len() == 25
+    let cells = [0u8; 1681]
+    encode(text, mut cells)?
+    for row in 0..rows.len() {
+        let line = std.text.strip_prefix(rows[row], "\x1b[0;38;2;0;0;0;48;2;255;255;255m")?
+        let symbols = std.text.strip_suffix(line, "\x1b[0m")?
+        assert std.text.char_count(symbols) == 49
+        let x: u64 = 0
+        for c in symbols.chars() {
+            assert c == 32 || c == 0x2580 || c == 0x2584 || c == 0x2588
+            for half in 0..2 {
+                let y = 2 * row + half
+                let black = c == 0x2588 || (half == 0 && c == 0x2580) || (half == 1 && c == 0x2584)
+                if x < 4 || x >= 45 || y < 4 || y >= 45 { assert !black }
+                else { assert black == ((cells[41 * (y - 4) + x - 4] & 1) != 0) }
+            }
+            x += 1
+        }
+    }
+}

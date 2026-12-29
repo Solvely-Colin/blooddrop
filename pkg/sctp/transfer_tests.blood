@@ -1,0 +1,82 @@
+namespace sctp
+
+/// One round per simulated RTT. Supply a SACK for every two DATA chunks and at the end of a burst.
+@budget(max_heap_allocs: 0)
+priv fn run_path(mut a: Association, mut b: Association, data: [u8], mut out: Vec<u8>,
+    mut train: Vec<u8>, rtt: u64, lose_every: u64, messages: u64) -> u64 fails { Error } {
+    let sent: u64 = 0
+    let read: u64 = 0
+    let now = a.now
+    let packets: u64 = 0
+    for round in 0..10000 {
+        while sent < messages && a.available() >= data.len() {
+            a.send(53, data)?
+            sent += 1
+        }
+        train.clear()
+        while a.poll(now)? is .Some(frame) {
+            train.push_u16_be(frame.len().to_u16())
+            train.push_bytes(frame)
+        }
+        let arrival = now + rtt / 2
+        now += rtt
+        let pos: u64 = 0
+        while pos < train.len() {
+            let length = std.bytes.load_u16_be(train.view_of(), pos).to_u64()
+            pos += 2 + length
+            packets += 1
+            if lose_every != 0 && packets % lose_every == 0 { continue }
+            b.receive(train.view_of()[pos - length..pos], arrival)?
+            while b.read(mut out)? is .Some(ppid) {
+                assert ppid == 53
+                assert std.bytes.eq(data, out.view_of())
+                read += 1
+            }
+            if packets % 2 == 0 {
+                if b.poll(arrival)? is .Some(ack) {
+                    a.receive(ack, now)?
+                }
+            }
+        }
+        if b.poll(arrival)? is .Some(ack) { a.receive(ack, now)? }
+        if read == messages && a.buffered() == 0 { return packets }
+        if train.len() == 0 {
+            let .Some(deadline) = a.deadline() else { fail .WouldBlock }
+            now = std.num.max(now, deadline)
+        }
+    }
+    fail .TimedOut
+}
+
+/// One MiB per step, including the simulated link, CRCs, reassembly and byte comparisons.
+pub fn bench_ordered_mib(mut bench: std.perf.Bencher) -> u64 {
+    let .Ok(a) = try Association.established(config(true)) else { return 0 }
+    let .Ok(b) = try Association.established(config(false)) else { return 0 }
+    let data = Vec.filled<u8>(16384, 37)
+    let out = Vec.with_capacity<u8>(data.len())
+    let train = Vec.with_capacity<u8>(32 * 1202)
+    let total: u64 = 0
+    while bench.step() {
+        let .Ok(n) = try run_path(mut a, mut b, data.view_of(), mut out, mut train, 4, 0, 64) else {
+            assert false
+            return 0
+        }
+        total += n
+    }
+    total
+}
+
+test "ordered transfers survive simulated loss and TSN wrap without heap churn" {
+    let data = Vec.filled<u8>(16384, 37)
+    let out = Vec.with_capacity<u8>(data.len())
+    let train = Vec.with_capacity<u8>(32 * 1202)
+    let losses: Vec<u64> = [0, 37, 11]
+    let delays: Vec<u64> = [4, 80, 220]
+    for i in 0..3 {
+        let a = Association.established(config(true))?
+        let b = Association.established(config(false))?
+        let packets = run_path(mut a, mut b, data.view_of(), mut out, mut train, delays[i], losses[i], 64)?
+        assert packets == 64 * 14 + a.retransmissions()
+        assert (a.retransmissions() == 0) == (losses[i] == 0)
+    }
+}

@@ -1,0 +1,74 @@
+namespace blooddrop
+
+// Test-only scalars and IVs consist of a single repeated byte. Vectors use
+// the shared browser functions in pair_crypto.blood,
+// plus Web Crypto HKDF deriveBits for the independent device key.
+priv layer PairFixture(byte: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, byte) }
+}
+
+priv const BROWSER_POINT: str = "040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794"
+priv const BROWSER_OFFER: str = "ERERERERERERERERbnNNziAdLiuJdX5e5iwdQ6hY1VtE-RENzLcyd9YvbfgatwOS5ws"
+
+test "sealed inbox descriptions match Web Crypto in both directions" {
+    provide { PairFixture(0x22) } {
+        let keys = inbox_keys()?
+        defer PairKeys.wipe(move keys)
+        let ticket = std.text.repeat("3", 64)
+        assert keys.point == "04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285"
+        assert inbox_unseal(keys, BROWSER_POINT, ticket, BROWSER_OFFER)? == "v=0\r\ns=Browser offer\r\n"
+        let answer = inbox_seal(keys, BROWSER_POINT, ticket, "v=0\r\ns=Receiver answer\r\n")?
+        assert answer == "IiIiIiIiIiIiIiIiJifx0xS_RPqH06dvqLjiXV83-Ao7WtTgEnjMdX670YjaP_mzGCIsJg"
+        assert inbox_device_key(keys, BROWSER_POINT, ticket)? == "956e0e3136bdb602c309f6286b478921a42552514f49fa22448b3a6d916d594f"
+        assert (try inbox_unseal(keys, BROWSER_POINT, ticket, answer)) is .Err(.Rejected)
+    }
+}
+
+test "the inbox refuses stale tickets and malformed or altered envelopes" {
+    provide { PairFixture(0x22) } {
+        let keys = inbox_keys()?
+        defer PairKeys.wipe(move keys)
+        let ticket = std.text.repeat("3", 64)
+        for bad in ["", std.text.repeat("A", 64), std.text.repeat("4", 64)] {
+            assert (try inbox_unseal(keys, BROWSER_POINT, bad, BROWSER_OFFER)) is .Err(.Rejected)
+        }
+        for bad in ["", keys.point.clone(), std.text.ascii_upper_str(BROWSER_POINT), std.text.repeat("04", 65)] {
+            assert (try inbox_device_key(keys, bad, ticket)) is .Err(.Rejected)
+        }
+        let changed = BROWSER_OFFER.clone()
+        changed.push("A")
+        for bad in ["", "AA", "$BROWSER_OFFER=", std.text.repeat("A", 15001), changed] {
+            assert (try inbox_unseal(keys, BROWSER_POINT, ticket, bad)) is .Err(.Rejected)
+        }
+    }
+}
+
+test "the inbox bounds description envelopes before encryption" {
+    provide { PairFixture(0x44) } {
+        let keys = inbox_keys()?
+        defer PairKeys.wipe(move keys)
+        let ticket = std.text.repeat("a", 64)
+        for bad in ["", "x", std.text.repeat("x", 11223)] {
+            let sealed: Option<str> = try inbox_seal(keys, BROWSER_POINT, ticket, bad)
+            assert sealed.is_none()
+        }
+        let largest = inbox_seal(keys, BROWSER_POINT, ticket, std.text.repeat("x", 11222))?
+        assert largest.len() == 15000
+    }
+}
+
+test "fresh inbox keys agree on one device secret per ticket" {
+    provide { std.sys.Random.Live } {
+        let local = inbox_keys()?
+        defer PairKeys.wipe(move local)
+        let remote = inbox_keys()?
+        defer PairKeys.wipe(move remote)
+        assert local.point != remote.point
+        let ticket = std.text.repeat("5", 64)
+        let key = inbox_device_key(local, remote.point, ticket)?
+        defer std.text.zeroize(mut key)
+        assert digest_text(key)
+        assert inbox_device_key(remote, local.point, ticket)? == key
+        assert inbox_device_key(remote, local.point, std.text.repeat("6", 64))? != key
+    }
+}

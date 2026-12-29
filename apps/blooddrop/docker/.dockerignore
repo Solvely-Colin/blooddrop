@@ -1,0 +1,13 @@
+**
+!blooddrop-inbox
+!runtime/ld-linux-x86-64.so.2
+!runtime/libc.so.6
+!runtime/libssl.so.3
+!runtime/libcrypto.so.3
+!runtime/libz.so.1
+!runtime/libzstd.so.1
+!runtime/ca-certificates.crt
+!notices/*
+!empty/state
+!empty/incoming
+empty/*/**

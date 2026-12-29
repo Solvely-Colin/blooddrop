@@ -1,0 +1,8 @@
+namespace blooddrop.signal.community
+
+/// Standalone pairing server. The system provides the entry point's services.
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    blooddrop.signal.serve()?
+}

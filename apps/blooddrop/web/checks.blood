@@ -1,0 +1,51 @@
+namespace blooddrop.web
+
+/// Unanswered ICE checks on one stable browser candidate pair. A new
+/// pair or incomplete observation starts a new window. Times are monotonic
+/// milliseconds from the end of signaling, never from invitation creation.
+@derive(Copy)
+@repr(C)
+pub struct Checks {
+    priv start: u32 = 0
+    priv last: u32 = 0
+    priv samples: u32 = 0
+    priv first_sent: u32 = 0
+    priv first_answered: u32 = 0
+    priv sent: u32 = 0
+    priv received: u32 = 0
+    priv answered: u32 = 0
+}
+
+@export("drop_checks_size")
+pub fn checks_size() -> u32 { std.mem.size_of<Checks>().to_u32() }
+
+@export("drop_checks_reset")
+pub fn reset(mut checks: Checks) { checks = Checks {} }
+
+/// Called only for an in-progress pair with no responses on any path.
+/// The observed 5G failure sustained about 15 checks/s in each direction.
+/// Require several seconds of new traffic, not just a large initial burst.
+@export("drop_one_way")
+pub fn one_way(mut checks: Checks, now: u32, sent: u32, received: u32, answered: u32) -> u32 {
+    if sent == 0 || received == 0 || answered == 0 {
+        reset(mut checks)
+        return 0
+    }
+    if checks.samples == 0 || now <= checks.last || now - checks.last > 1500 ||
+        sent <= checks.sent || received <= checks.received || answered <= checks.answered {
+        checks.start = now
+        checks.first_sent = sent
+        checks.first_answered = answered
+        checks.samples = 0
+    }
+    checks.last = now
+    checks.sent = sent
+    checks.received = received
+    checks.answered = answered
+    checks.samples += 1
+    if now >= 4000 && checks.samples >= 4 && now - checks.start >= 2750 &&
+        sent - checks.first_sent >= 32 && answered - checks.first_answered >= 32 {
+        return 1
+    }
+    0
+}

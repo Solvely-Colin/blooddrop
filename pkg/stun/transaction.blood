@@ -1,0 +1,59 @@
+namespace stun
+
+/// A single UDP transaction on a caller-owned socket. All times are monotonic milliseconds.
+pub struct Transaction {
+    priv request: Vec<u8>
+    priv server: std.sys.SocketAddr
+    priv id: Id
+    priv kind: u16
+    priv due: u64
+    priv expiry: u64
+    priv attempts: u64
+}
+
+pub fn Transaction.new(server: std.sys.SocketAddr, request: [u8], now: u64, deadline: u64) -> Transaction fails { Error } {
+    if deadline <= now { fail .TimedOut }
+    let packet = decode(request)?
+    if packet.kind & 0x0110 != 0 { fail .InvalidPacket }
+    let bytes = Vec.with_capacity<u8>(request.len())
+    bytes.push_bytes(request)
+    Transaction {
+        server: server, request: bytes, id: packet.id, kind: packet.kind,
+        due: now, expiry: std.num.min(deadline, now + std.num.min(39500, std.u64.MAX - now)), attempts: 0,
+    }
+}
+
+pub fn Transaction.binding(server: std.sys.SocketAddr, id: Id, now: u64, deadline: u64) -> Transaction fails { Error } {
+    let writer = Writer.new()
+    writer.start(1, id)?
+    Transaction.new(server, writer.finish(b"", true)?, now, deadline)?
+}
+
+pub fn Transaction.deadline(t: Transaction) -> u64 { t.due }
+
+pub fn Transaction.poll(mut t: Transaction, now: u64) -> Option<[u8]> from { t } fails { Error } {
+    if now >= t.expiry { fail .TimedOut }
+    if now < t.due || t.attempts >= 7 { return .None }
+    let wait = 500 << t.attempts
+    t.attempts += 1
+    t.due = if t.attempts == 7 { t.expiry } else { now + std.num.min(wait, t.expiry - now) }
+    .Some(t.request.view_of())
+}
+
+/// Matching checks address, transaction ID, method and response class. Authenticated
+/// protocols must still verify the response integrity before accepting its fields.
+pub fn Transaction.response(t: Transaction, source: std.sys.SocketAddr, bytes: [u8], now: u64) -> Packet from { bytes } fails { Error } {
+    if now >= t.expiry { fail .TimedOut }
+    if source != t.server || t.attempts == 0 { fail .Unrelated }
+    let response = decode(bytes)?
+    if response.id != t.id || (response.kind != t.kind + 0x100 && response.kind != t.kind + 0x110) {
+        fail .Unrelated
+    }
+    response
+}
+
+pub fn Transaction.mapped(t: Transaction, source: std.sys.SocketAddr, bytes: [u8], now: u64) -> std.sys.SocketAddr fails { Error } {
+    let packet = t.response(source, bytes, now)?
+    if packet.kind != 0x101 { fail .Rejected }
+    packet.address(0x20)?
+}

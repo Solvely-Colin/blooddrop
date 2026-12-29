@@ -1,0 +1,66 @@
+namespace sctp
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidConfig
+    InvalidPacket
+    BadChecksum
+    WrongAssociation
+    Unsupported
+    WouldBlock
+    TooLarge
+    InvalidTime
+    TimedOut
+    Closing
+}
+
+@derive(Copy)
+pub struct Endpoint {
+    pub port: u16
+    pub tag: u32
+    pub initial_tsn: u32
+}
+
+@overflow(wrap)
+priv fn advance(base: u32, offset: u64) -> u32 {
+    base + (offset & 0xffffffff).to_u32()
+}
+
+@overflow(wrap)
+priv fn distance(base: u32, value: u32) -> u64 {
+    (value - base).to_u64()
+}
+
+priv fn aligned(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn header(mut out: Vec<u8>, source: u16, destination: u16, tag: u32) {
+    out.clear()
+    out.push_u16_be(source)
+    out.push_u16_be(destination)
+    out.push_u32_be(tag)
+    out.push_u32_le(0)
+}
+
+priv fn seal(mut out: Vec<u8>) {
+    while out.len() % 4 != 0 { out.push(0) }
+    let crc = std.hash.crc32c(out.view_of())
+    out.put_u32_le(8, crc)
+}
+
+/// Validate all chunk boundaries before changing association state.
+priv fn verify(bytes: [u8], source: u16, destination: u16, tag: u32) fails { Error } {
+    if bytes.len() < 16 || bytes.len() > 65535 { fail .InvalidPacket }
+    if std.bytes.load_u16_be(bytes, 0) != source || std.bytes.load_u16_be(bytes, 2) != destination ||
+        std.bytes.load_u32_be(bytes, 4) != tag { fail .WrongAssociation }
+    let crc = std.hash.crc32c(bytes[0..8])
+    crc = std.hash.crc32c_from(crc, b"\x00\x00\x00\x00")
+    crc = std.hash.crc32c_from(crc, bytes[12..bytes.len()])
+    if crc != std.bytes.load_u32_le(bytes, 8) { fail .BadChecksum }
+    let at: u64 = 12
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { fail .InvalidPacket }
+        let size = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        if size < 4 || aligned(size) > bytes.len() - at { fail .InvalidPacket }
+        at += aligned(size)
+    }
+}

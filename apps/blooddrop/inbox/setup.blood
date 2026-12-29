@@ -1,0 +1,57 @@
+namespace blooddrop
+
+priv const INBOX_VERSION: str = "blooddrop-inbox 0.28.0"
+
+priv fn inbox_child(parent: std.os.DirFd, name: str, private: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    try { parent.mkdir_at_bytes(name, 0o700)? } catch {
+        std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code } } },
+    }
+    let dir = parent.open_dir_at_nofollow(name)?
+    errdefer dir.close_quiet()
+    let info = dir.borrow().fstat()?
+    let permissions = std.sys.stat_meta(info).mode & 0o777
+    if std.os.current_euid() != .Some(std.sys.stat_uid(info)) || (permissions & 0o022) != 0 ||
+        (private && permissions != 0o700) { fail .File }
+    move dir
+}
+
+// Only create the stock per-user layout. A custom path or Docker volume
+// must already exist, so a missing mount cannot silently redirect writes.
+priv fn inbox_path(variable: str, leaf: str) -> str
+    needs { std.sys.Env, std.os.Libc } fails { Failure, std.os.Errno } {
+    if std.sys.Env.var(variable) is .Some(value) {
+        if value.is_empty() { fail .File }
+        return value.clone()
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Failure.File }
+    if !home.starts_with("/") || home == "/" { fail .File }
+    let dir = directory(home, 0)?
+    defer dir.close_quiet()
+    let local = inbox_child(dir, ".local", false)?
+    defer local.close_quiet()
+    let share = inbox_child(local, "share", false)?
+    defer share.close_quiet()
+    let app = inbox_child(share, "blooddrop-inbox", true)?
+    defer app.close_quiet()
+    let child = inbox_child(app, leaf, true)?
+    defer child.close_quiet()
+    std.path.join(home, ".local/share/blooddrop-inbox/$leaf")
+}
+
+priv fn inbox_setup(state: str, incoming: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Random }
+    fails { Failure, std.os.Errno, std.sys.IoError } {
+    let config = inbox_config(["serve"], state, incoming, "9007199254740991")?
+    inbox_roots(config)?
+    std.sys.Stdio.write_out("BloodDrop inbox\nFiles: $incoming\n")?
+    if trust_list(state)?.is_empty() {
+        let secret = trust_add(state, "first-device")?
+        defer std.text.zeroize(mut secret)
+        std.sys.Stdio.write_out("Save this first-device key privately. It will only be shown once.\n")?
+        std.sys.Stdio.write_out(secret)?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        std.sys.Stdio.write_out("Your enrolled devices are unchanged.\n")?
+    }
+    std.sys.Stdio.write_out("Run blooddrop-inbox serve on this host, then open http://127.0.0.1:8787/ here.\nFor another device, configure the trusted HTTPS origin and reachable UDP address.\n")?
+}

@@ -1,0 +1,490 @@
+namespace blooddrop
+
+/// Selection and queue control live in the browser. The shared Blood
+/// policy validates all file lists on both sides of the data channel.
+priv const QUEUE: str = r###"
+let queue=null,manifest=null,collecting=false;
+const pageSize=40,encoder=new TextEncoder();
+const fileCount=n=>n.toLocaleString()+(n===1?' file':' files');
+const leaf=path=>path.split('/').pop();
+const limit=field=>flow.wasm.drop_queue_limit(field);
+const activeItem=()=>queue?.items[queue.index];
+const hasCopies=()=>!sender&&!!(sync?.saved.length||queue?.verified&&!queue.persisted);
+function newQueue(items){
+ return {items,index:0,total:0,done:0,skippedBytes:0,skipped:0,verified:0,retained:0,page:0,started:false};
+}
+function queueEntry(path,bytes,file){
+ if(typeof path!=='string'||!path||path.length>limit(2)||/[\r\n\uD800-\uDFFF]/u.test(path)||
+    !Number.isSafeInteger(bytes)||bytes<0)throw Error();
+ return {path:path.normalize('NFC'),size:bytes,file,status:'Waiting',skip:false};
+}
+function frame(item){return JSON.stringify({name:item.path,size:item.size})}
+function validateQueue(q){
+ const e=flow.wasm;
+ if(!q.items.length||q.items.length>limit(0))throw Error();
+ let length=0,total=0;
+ for(const item of q.items){
+  total+=item.size;
+  length+=encoder.encode(frame(item)).length;
+  if(length>limit(1)||!Number.isSafeInteger(total))throw Error();
+ }
+ const bytes=encoder.encode(q.items.map(x=>x.path).join('\n'));
+ const ptr=e.blood_alloc(bytes.length,16)>>>0;
+ if(!ptr)throw Error();
+ try{
+  new Uint8Array(e.memory.buffer,ptr,bytes.length).set(bytes);
+  const bad=e.drop_paths(ptr,bytes.length,q.items.length);
+  if(bad)throw Error();
+ }finally{e.blood_free(ptr,bytes.length)}
+ q.total=total;
+}
+function listSummary(){
+ const q=queue;
+ if(!q)return;
+ if(!sender&&!q.started){
+  let count=0,total=0;
+  for(const item of q.items)if(!item.skip){count++;total+=item.size}
+  el('queueCount').textContent=count+' of '+q.items.length+' selected';
+  el('queueTotal').textContent=size(total);
+  el('accept').disabled=count===0;
+  if(sync)syncSelection(count===q.items.length);
+  const toggle=el('selectFiles');
+  toggle.textContent=count?'Clear selection':'Select all';
+  toggle.setAttribute('aria-label','Select all files or clear selection');
+  toggle.setAttribute('aria-describedby','queueCount');
+  toggle.setAttribute('aria-pressed',count===0?'false':count===q.items.length?'true':'mixed');
+  return;
+ }
+ const active=q.started&&q.index<q.items.length;
+ const count=q.items.length;
+ el('queueCount').textContent=active?'File '+(q.index+1)+' of '+count:
+  q.started?q.verified+' verified'+(q.skipped?' · '+q.skipped+' skipped':''):fileCount(count);
+ const current=active?(sender?confirmed:received):0;
+ const wanted=q.total-q.skippedBytes;
+ el('queueTotal').textContent=q.started?size(q.done+current)+' of '+size(wanted):size(q.total);
+ el('queueBar').hidden=!active;
+ el('queueBar').value=active?(wanted?(q.done+current)/wanted:q.index/count):1;
+}
+function queueButton(symbol,label,action){
+ const b=document.createElement('button');
+ const ns='http://www.w3.org/2000/svg';
+ const icon=document.createElementNS(ns,'svg'),use=document.createElementNS(ns,'use');
+ icon.setAttribute('class','icon');icon.setAttribute('aria-hidden','true');icon.setAttribute('focusable','false');
+ use.setAttribute('href','#'+symbol);icon.append(use);b.append(icon);
+ b.type='button';b.setAttribute('aria-label',label);b.title=label;b.onclick=action;
+ return b;
+}
+function renderQueue({moved,paging=false}={}){
+ const q=queue;
+ if(!q)return;
+ const draft=phase==='draft',count=q.items.length;
+ // Keep the user's place when the active file changes or rows are reordered.
+ const list=el('queueItems'),focused=document.activeElement;
+ const old=focused?.closest('.queueRow'),restore=!paging&&old?.parentElement===list;
+ const controls='button,input,a';
+ const position=restore?Math.min(moved??(Number(old.getAttribute('aria-posinset'))-1),count-1):-1;
+ const action=restore?[...old.querySelectorAll(controls)].indexOf(focused):-1;
+ if(position>=0)q.page=Math.floor(position/pageSize);
+ show('queue');listSummary();
+ el('selectFiles').hidden=sender||q.started||stopped();
+ el('draftControls').hidden=!draft;
+ el('queueItems').hidden=!count;
+ el('sendQueue').disabled=!count||collecting;
+ const pages=Math.ceil(count/pageSize);
+ q.page=Math.max(0,Math.min(q.page,pages-1));
+ el('pages').hidden=pages<=1;
+ el('pageLabel').textContent=(q.page+1)+' / '+pages;
+ el('prevPage').disabled=q.page===0;el('nextPage').disabled=q.page+1>=pages;
+ list.replaceChildren();
+ for(let i=q.page*pageSize;i<Math.min(count,(q.page+1)*pageSize);i++){
+  const item=q.items[i],row=document.createElement('div');
+  const current=q.started&&!stopped()&&i===q.index;
+  row.className='queueRow'+(current?' current':'');row.setAttribute('role','listitem');
+  row.tabIndex=-1;
+  row.setAttribute('aria-posinset',String(i+1));row.setAttribute('aria-setsize',String(count));
+  if(current)row.setAttribute('aria-current','step');
+  const label=document.createElement('span'),path=document.createElement('b'),note=document.createElement('small');
+  label.className='caption';path.textContent=item.path;
+  note.textContent=size(item.size)+' · '+(current?'Active':item.skip?'Skipped':item.status);
+  label.append(path,note);row.append(label);
+  if(draft){
+   const name=item.path+', '+(i+1)+' of '+count;
+   const up=queueButton('moveUp','Move up '+name,()=>moveItem(i,i-1));
+   const down=queueButton('moveDown','Move down '+name,()=>moveItem(i,i+1));
+   up.disabled=i===0;down.disabled=i===count-1;
+   row.append(up,down,queueButton('removeItem','Remove '+item.path+' from queue',()=>moveItem(i,-1)));
+  }else if(!sender&&item.blob){
+   const a=document.createElement('a');a.textContent='Save';a.setAttribute('aria-label','Save '+item.path);
+   item.url??=URL.createObjectURL(item.blob);a.href=item.url;a.download=leaf(item.path);row.append(a);
+  }else if(!sender&&!stopped()&&!sync?.active&&(!q.started||i>q.index)){
+   row.classList.add('selectable');
+   const choice=document.createElement('label');choice.className='queueChoice';
+   const check=document.createElement('input');check.type='checkbox';check.checked=!item.skip;
+   check.setAttribute('aria-label','Receive '+item.path);
+   note.id='queueNote'+i;check.setAttribute('aria-describedby',note.id);
+   check.onchange=()=>{
+    if(queue!==q||stopped()||q.started&&i<=q.index)return;
+    item.skip=!check.checked;
+    note.textContent=size(item.size)+' · '+(item.skip?'Skipped':'Waiting');
+    if(!q.started)listSummary();
+   };
+   choice.append(label,check);row.append(choice);
+  }
+  list.append(row);
+ }
+ // A page with no actions must still be keyboard-scrollable.
+ list.tabIndex=list.querySelector(controls)?-1:0;
+ if(paging){
+  list.scrollTop=0;
+  list.children[0]?.focus();
+ }else if(restore){
+  const row=list.children[position-q.page*pageSize];
+  const target=row?.querySelectorAll(controls)[action];
+  if(target&&!target.disabled)target.focus();
+  else (row||el('addFiles')).focus();
+ }
+}
+function moveItem(i,to){
+ if(phase!=='draft'||collecting||!queue)return;
+ const q=queue;
+ const [item]=q.items.splice(i,1);
+ if(to<0)q.total-=item.size;
+ else{q.items.splice(to,0,item);q.page=Math.floor(to/pageSize)}
+ renderQueue({moved:to<0?i:to});
+}
+el('prevPage').onclick=()=>{if(queue){queue.page--;renderQueue({paging:true})}};
+el('nextPage').onclick=()=>{if(queue){queue.page++;renderQueue({paging:true})}};
+el('selectFiles').onclick=()=>{
+ if(!queue||sender||queue.started||phase!=='offer')return;
+ const skip=queue.items.some(item=>!item.skip);
+ for(const item of queue.items)item.skip=skip;
+ renderQueue();
+};
+function draft(items){
+ if(dead||!sender||!flow||!['idle','draft'].includes(phase))return;
+ const q=newQueue([...(queue?.items||[]),...items]);
+ if(q.items.length)validateQueue(q);
+ queue=q;phase='draft';warn('');compact();hide('sample','reach');
+ show('reset');panel('Transfer queue','One invitation for the entire selection');
+ title('Review files','Add, remove or reorder files. Only relative folder names are shared.');
+ renderQueue();
+}
+function fileSelection(files,asFolder){
+ if(!files.length)return;
+ if(files.length+(queue?.items.length||0)>limit(0))throw Error();
+ if(asFolder&&Array.from(files).some(f=>!f.webkitRelativePath))throw Error();
+ if(!queue&&!asFolder&&files.length===1&&!files[0].webkitRelativePath){pick(files[0]);return}
+ draft(Array.from(files,f=>queueEntry(f.webkitRelativePath||f.name,f.size,f)));
+}
+function selectionError(){
+ warn('Check the selection for duplicate paths, unsupported names or an oversized list. Choose up to '+fileCount(limit(0))+'.');
+}
+function selection(input,asFolder){
+ if(!flow||collecting||dead||!['idle','draft'].includes(phase))return;
+ try{fileSelection(input.files,asFolder)}catch{selectionError()}
+ finally{input.value=''}
+}
+el('source').onchange=()=>selection(el('source'),false);
+el('folder').onchange=()=>selection(el('folder'),true);
+el('chooseFolder').onclick=el('addFolder').onclick=()=>el('folder').click();
+el('draftStart').onclick=()=>draft([]);
+el('addFiles').onclick=()=>el('source').click();
+el('sendQueue').onclick=()=>{
+ if(phase!=='draft'||!queue?.items.length||collecting)return;
+ launchQueue();
+};
+function launchQueue(){
+ phase='connect';selected=queue.items[0]?.file;
+ hide('queue','draftControls');warn('');
+ displayFile({name:fileCount(queue.items.length),size:queue.total});
+ beginPair();
+}
+async function dropFiles(transfer){
+ if(!flow||collecting||!sender||!['idle','draft'].includes(phase))return;
+ // Drag data is readable only during the drop event. Capture all handles now.
+ const handles=Array.from(transfer.items||[]).filter(x=>x.kind==='file').map(x=>x.webkitGetAsEntry?.());
+ if(!handles.some(x=>x?.isDirectory)){
+  try{fileSelection(transfer.files,false)}catch{selectionError()}
+  return;
+ }
+ collecting=true;el('sendQueue').disabled=true;warn('Reading the selected folders…');
+ try{
+  const items=await collectEntries(handles,()=>{if(dead)throw Error()});
+  if(!items.length)throw Error();
+  draft(items);
+ }catch{if(!dead)selectionError()}
+ finally{collecting=false;if(!dead&&queue)renderQueue()}
+}
+
+// The drag API returns paged entries. Reopened handles are async iterables.
+// Both sources share one bounded traversal and the same queue validation.
+async function* childrenOf(node){
+ if(node.kind==='directory'){yield* node.values();return}
+ const reader=node.createReader();
+ for(;;){
+  const batch=await new Promise((resolve,reject)=>reader.readEntries(resolve,reject));
+  if(!batch.length)return;
+  yield* batch;
+ }
+}
+async function collectEntries(handles,check,prepare=null,progress=null){
+ const items=[];
+ const remaining=limit(0)-(queue?.items.length||0);
+ let directories=0,bytes=0;
+ async function visit(node,parent,depth){
+  check();
+  if(depth>limit(3)||!node?.name||/[\\/]/.test(node.name))throw Error();
+  const path=parent+node.name;
+  if(path.length>limit(2))throw Error();
+  if(node.isDirectory||node.kind==='directory'){
+   if(++directories>limit(0))throw Error();
+   for await(const child of childrenOf(node))await visit(child,path+'/',depth+1);
+   return;
+  }
+  if(items.length>=remaining||(!node.isFile&&node.kind!=='file'))throw Error();
+  const file=node.kind==='file'?await node.getFile():await new Promise((resolve,reject)=>node.file(resolve,reject));
+  check();
+  const item=queueEntry(path,file.size,file);
+  bytes+=encoder.encode(frame(item)).length;
+  if(bytes>limit(1))throw Error();
+  items.push(item);
+  if(items.length%64===0)progress?.(items.length);
+ }
+ if(handles.length>limit(0))throw Error();
+ for(const handle of handles){
+  check();
+  if(prepare)await prepare(handle);
+  await visit(handle,'',1);
+ }
+ check();
+ return items;
+}
+
+async function sendManifest(){
+ const peer=pc;
+ for(const item of queue.items){
+  if(dead||phase!=='manifest'||peer!==pc)return;
+  while(channel.bufferedAmount>=262144){
+   await waitSender();
+   if(dead||phase!=='manifest'||peer!==pc)return;
+  }
+  if(!send(frame(item)))return;
+ }
+ phase='offered';watch(600000);
+}
+function offerQueue(){
+ const q=queue;
+ phase='manifest';title('Offering files…','Waiting for the receiver to choose which files to accept.');
+ panel('Awaiting approval','No file bytes sent yet');
+ show('queue');hide('file');renderQueue();watch(60000);
+ const header=sync?'sync '+sync.round+' '+q.items.length+' '+q.total+' '+JSON.stringify(sync.name):'queue '+q.items.length+' '+q.total;
+ if(send(header))sendManifest().catch(()=>fail('The file list could not be sent.'));
+}
+async function readManifest(data){
+ if(typeof data!=='string'||data.length>8192)throw Error();
+ if(!manifest){
+  const fields=/^queue ([1-9][0-9]{0,4}) (0|[1-9][0-9]{0,15})$/.exec(data);
+  if(!fields)throw Error();
+  phase='manifest';hide('compare');panel('Incoming queue','Checking the file list');watch(60000);
+  if(!flow)flow=await engine();
+  if(dead||phase!=='manifest')return;
+  const count=Number(fields[1]),total=Number(fields[2]);
+  if(count>limit(0)||!Number.isSafeInteger(total))throw Error();
+  manifest={count,total,bytes:0,items:[]};return;
+ }
+ const list=manifest,n=encoder.encode(data).length;
+ if(n>8192)throw Error();
+ list.bytes+=n;
+ if(list.bytes>limit(1))throw Error();
+ const value=JSON.parse(data);
+ list.items.push(queueEntry(value.name,value.size,null));
+ if(list.items.length<list.count)return;
+ const q=newQueue(list.items);
+ validateQueue(q);
+ if(q.total!==list.total)throw Error();
+ if(sync){manifest=null;await syncOffer(q);return}
+ manifest=null;queue=q;phase='offer';compact();panel('Incoming files','Encrypted · WebRTC');
+ title('Review files','Uncheck files to skip them. Verified files can be saved separately or together as a ZIP.');
+ el('accept').textContent='Receive selected';el('accept').disabled=false;el('cancel').textContent='Decline';
+ show('accept','cancel');hide('resume','file');renderQueue();watch(600000);
+}
+function resetItem(){
+ clearTimeout(timer);clearTimeout(recovery?.deadline);recovery=null;
+ received=used=sent=confirmed=previous=latest=speed=0;
+ sourceHash=rootHash=prefix=hash=undefined;
+ localPause=remotePause=paused=false;
+ stage='protocol';storage='';segments=[];writer=entry=handle=dir=null;
+ hide('checkpoint','pause','rate','bar','skipFile');el('bar').value=0;
+}
+function endItem(skipped){
+ const q=queue,item=activeItem();
+ if(skipped){item.skip=true;q.skipped++;q.skippedBytes+=item.size}
+ else{
+  item.status='Verified';q.verified++;q.done+=item.size;
+  // A completed batch can be dropped or folded into tab history. Count
+  // receipts here so a stop between batches keeps its verified totals.
+  if(sync?.active){
+   // Keep the sender's actual verified digest. The whole snapshot still
+   // waits for the batch receipt before it becomes the next baseline.
+   if(sender)sync.snapshot.get(item.path).digest=sourceHash;
+   sync.files++;sync.bytes+=item.size;
+  }
+  if(!sender)q.storage=!q.storage||q.storage===storage?storage:'Mixed';
+ }
+ item.file=null;q.index++;resetItem();
+}
+function finishQueue(){
+ const q=queue;
+ if(sync){finishSyncBatch();return}
+ completed=true;
+ phase=sender?'sent':'ready';
+ clearTimeout(timer);clearTimeout(disconnect);endPower();forgetSession();
+ finishReport(!q.verified?'skipped':q.skipped?'completed with skips':'verified');
+ hide('pause','cancel','checkpoint','rate','bar','skipFile','file','accept','compare','hash');
+ if(standalone)show('reset');
+ panel('Queue complete',fileCount(q.verified)+' verified');
+ title(sender?'Transfer complete':'Ready to save',!q.verified?'No files transferred.':
+  sender?'The other device checked each delivered file.':'Save files individually or prepare a ZIP to keep the folder structure.');
+ q.page=0;el('queueItems').scrollTop=0;
+ el('state').textContent=q.verified?'Verified · SHA-256':'No files transferred';
+ renderQueue();offerDownloads();
+ // Let the final ordered message drain, especially an omitted marker
+ // queued behind in-flight data. Bound cleanup if the peer disappears.
+ if(sender){
+  const peer=pc,deadline=setTimeout(()=>peer.close(),30000);
+  channel.onclose=()=>{clearTimeout(deadline);peer.close()};
+  channel.close();
+ }
+}
+function senderNext(skipped){
+ wakeSender();queue.started=true;
+ endItem(skipped);
+ if(!activeItem()){finishQueue();return}
+ selected=activeItem().file;phase='offered';renderQueue();
+ title('Waiting for receiver','Ready for the next file.');watch(600000);
+}
+function sendItem(){
+ const item=activeItem();
+ if(!item)return;
+ queue.started=true;queue.page=Math.floor(queue.index/pageSize);
+ selected=item.file;meta={name:item.path,size:item.size};
+ displayFile(meta);renderQueue();
+}
+async function nextFile(){
+ const q=queue;
+ q.started=true;phase='advancing';hide('accept','resume','compare');
+ while(activeItem()?.skip){
+  if(!send('skip'))return;
+  endItem(true);
+ }
+ if(!activeItem()){finishQueue();return}
+ const item=activeItem();
+ if(sync?.destination&&!await syncWritable(sync))return;
+ if(dead||stopped()||queue!==q||activeItem()!==item)return;
+ q.page=Math.floor(q.index/pageSize);phase='offer';
+ meta={name:item.path,size:item.size};
+ displayFile(meta);renderQueue();if(!sync)show('skipFile');
+ await start(null);
+}
+async function commitItem(file){
+ const q=queue,item=activeItem();
+ let cleanup=false;
+ if(sync?.destination){
+  const s=sync;
+  stage='Auto Sync save';
+  s.saving=true;
+  title('Saving…','Writing the verified copy to your folder.');
+  try{
+   await syncSave(s.destination,item.path,file,()=>checkSync(s),bytes=>{
+    if(dead||sync!==s||stopped()||activeItem()!==item)return;
+    el('info').textContent=size(bytes)+' of '+size(file.size)+' written to your folder.';
+    send('sync saving '+bytes);
+   });
+  }catch{
+   // Only a verified copy from a still-consenting receiver may be saved.
+   // A manual download cannot establish that the folder write succeeded.
+   checkSync(s);
+   offerDownload(file,false);
+   fail('Use Save file to keep the verified copy before leaving this tab.');return;
+  }
+  checkSync(s);
+  s.saving=false;
+  cleanup=!await releaseStore();
+  checkSync(s);
+  // The selected folder already contains a verified copy. Keep the
+  // temporary handle for releaseQueue() even after resetItem().
+  if(cleanup){item.dir=dir;item.entry=entry}
+ }else{
+  item.blob=file;
+  if(dir&&entry){item.dir=dir;item.entry=entry}
+  else q.retained+=file.size;
+ }
+ const receipt='verified '+rootHash;
+ endItem(false);
+ if(cleanup){
+  send(receipt);
+  fail('Your file was saved. Clear the temporary browser copy before starting another sync.');
+  panel('File saved','Temporary cleanup incomplete');
+  show('forget');return;
+ }
+ if(!send(receipt)){
+  fail('The last file verified, but the receipt could not be sent.');return;
+ }
+ await nextFile();
+}
+el('skipFile').onclick=()=>{
+ if(!queue||!['checking','transfer'].includes(phase)||resuming())return;
+ phase='omitting';hide('skipFile','pause','checkpoint');
+ title('Skipping file…','Waiting for the sender to finish this item.');
+ if(send('omit'))watch(60000);
+};
+async function drainSkipped(data){
+ if(data!=='omitted')return;
+ if(!await releaseStore()){
+  warn('A skipped temporary file could not be removed. Clear temporary copies when you finish.');
+  activeItem().dir=dir;activeItem().entry=entry;
+ }
+ if(dead||phase!=='omitting')return;
+ endItem(true);await nextFile();
+}
+function offerDownloads(){
+ if(!hasCopies())return;
+ show('queueSaves','forget');
+}
+el('saveAll').onclick=async()=>{
+ const q=queue;
+ if(!hasCopies()||!stopped()||q.archive||q.zip)return;
+ const control=q.archive=new AbortController();
+ const status=el('archiveStatus');
+ show('archiveStatus');el('saveAll').disabled=true;
+ let shown=-Infinity;
+ try{
+  const zip=await zipFiles(q.items.filter(x=>x.blob),(done,total)=>{
+   const now=performance.now();
+   if(now-shown<160&&done<total)return;
+   shown=now;status.textContent='Preparing ZIP · '+size(done)+' of '+size(total);
+  },control.signal);
+  if(dead||queue!==q||control.signal.aborted)return;
+  q.zip=URL.createObjectURL(zip);
+  el('saveZip').href=q.zip;hide('saveAll');show('saveZip');
+  status.textContent='Folder paths preserved · '+size(zip.size);
+ }catch{
+  if(!dead&&queue===q&&!control.signal.aborted)status.textContent='Could not prepare the ZIP. Save each file separately.';
+ }finally{q.archive=null;el('saveAll').disabled=false}
+};
+async function releaseQueue(){
+ const q=queue;if(!q)return true;
+ q.archive?.abort();
+ if(q.zip)URL.revokeObjectURL(q.zip);
+ let removed=true;
+ for(const item of q.items){
+  if(item.url)URL.revokeObjectURL(item.url);
+  item.blob=item.file=null;
+  if(item.dir&&item.entry){
+   try{await item.dir.removeEntry(item.entry);item.entry=null}catch{removed=false}
+  }
+ }
+ if(removed)queue=null;
+ return removed;
+}
+"###

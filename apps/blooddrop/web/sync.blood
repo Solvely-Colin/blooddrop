@@ -1,0 +1,29 @@
+namespace blooddrop.web
+
+/// The browser passes four 64-bit integers. Only the previous size uses
+/// u64.MAX (JavaScript -1n) to represent an unseen path.
+@export("drop_sync_changed")
+pub fn sync_changed(previous_size: u64, previous_time: i64, current_size: u64, current_time: i64) -> u32 {
+    let previous: Option<blooddrop.flow.FileVersion> = if previous_size == std.u64.MAX { .None }
+        else { .Some(blooddrop.flow.FileVersion { size: previous_size, modified_ms: previous_time }) }
+    let current = blooddrop.flow.FileVersion { size: current_size, modified_ms: current_time }
+    if blooddrop.flow.sync_changed(previous, current) { 1 } else { 0 }
+}
+
+@export("drop_sync_interval")
+pub fn sync_interval(hidden: u32) -> u32 {
+    blooddrop.flow.sync_interval(if hidden == 0 { .Visible } else { .Hidden })
+}
+
+@export("drop_sync_budget")
+pub fn sync_budget() -> u64 { blooddrop.flow.MAX_SYNC_BYTES }
+
+@export("drop_sync_block")
+pub fn sync_block() -> u32 { blooddrop.flow.SYNC_BLOCK }
+
+/// A previous count of u64.MAX (JavaScript -1n) starts a new save.
+@export("drop_sync_save_wait")
+pub fn sync_save_wait(previous: u64, written: u64, total: u64) -> u32 {
+    let last: Option<u64> = if previous == std.u64.MAX { .None } else { .Some(previous) }
+    blooddrop.flow.sync_save_wait(last, written, total)
+}

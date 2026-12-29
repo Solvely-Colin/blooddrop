@@ -1,0 +1,53 @@
+namespace ice.io
+
+pub fn transaction_id() -> stun.Id needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(12)?
+    stun.Id {
+        high: std.bytes.load_u64_be(bytes.view_of(), 0),
+        low: std.bytes.load_u32_be(bytes.view_of(), 8),
+    }
+}
+
+pub fn credentials() -> ice.Credentials needs { std.sys.Random } fails { std.os.Errno } {
+    let seed = std.sys.Random.bytes(36)?
+    let fragment = std.enc.base64_str(seed.view_of()[0..12], .Standard)
+    let password = std.enc.base64_str(seed.view_of()[12..36], .Standard)
+    seed.zeroize()
+    ice.Credentials { fragment: fragment, password: password }
+}
+
+pub fn tie_breaker() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8)?
+    std.bytes.load_u64_be(bytes.view_of(), 0)
+}
+
+/// Gather IPv4 endpoints for a wildcard-bound socket without contacting an external server.
+/// For a socket bound to one interface, advertise only its actual address.
+pub fn hosts(fd: std.os.Fd) -> Vec<ice.Candidate> needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(fd)?
+    let result = Vec.new<ice.Candidate>()
+    if port == 0 { return result }
+    let ips = std.sys.Net.local_addrs()?
+    for ip in ips {
+        let first = ip.bits() >> 24
+        if first == 0 || first == 127 || first >= 224 { continue }
+        let addr = std.sys.SocketAddr.v4(ip, port)
+        let duplicate = for item in result {
+            if item.address == addr { break true }
+        } else { false }
+        if !duplicate {
+            let preference = (65535 - result.len()).to_u16()
+            result.push(ice.Candidate.new(addr, .Host, preference))
+            if result.len() == 100 { break }
+        }
+    }
+    result
+}
+
+/// The caller supplies the socket that won the check and the already protected datagram.
+/// Direct sends borrow the same buffer and never pass through a TURN writer.
+pub fn send_direct(agent: ice.Agent, fd: std.os.Fd, packet: [u8], now: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError, ice.Error } {
+    let .Some(route) = agent.selected(now) else { fail ice.Error.Expired }
+    if !route.direct() { fail ice.Error.Candidate }
+    std.sys.Net.send_to(fd, route.remote.address, packet)?
+}

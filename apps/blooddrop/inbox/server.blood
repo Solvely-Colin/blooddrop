@@ -1,0 +1,176 @@
+namespace blooddrop
+
+priv struct InboxConfig {
+    priv incoming: str
+    priv state: str
+    priv maximum: u64
+    priv address: std.sys.Ipv4Addr
+    priv origin: str
+    priv discovery: bool = false
+    priv automatic: bool = false
+}
+
+priv fn inbox_config(args: [str], state: str, incoming: str, ceiling: str) -> InboxConfig fails { Failure } {
+    if args.is_empty() || args[0] != "serve" || args.len() > 3 ||
+        state.is_empty() || incoming.is_empty() || state == incoming { fail .Rejected }
+    let host = if args.len() > 1 { args[1] } else { "127.0.0.1" }
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { fail Failure.Address }
+    let overlay = ip.bits() >> 22 == 0x191
+    if ip != std.sys.Ipv4Addr.LOCALHOST && !private_ip(ip) && !public_ip(ip) && !overlay { fail .Address }
+    let origin = if args.len() == 3 { args[2] } else { "" }
+    if args.len() == 3 && !blooddrop.signal.valid_origin(origin) { fail .Address }
+    if ip != std.sys.Ipv4Addr.LOCALHOST && origin.is_empty() { fail .Address }
+    let maximum = count(ceiling)?
+    if maximum == 0 || maximum > MAX_EXACT_OFFSET { fail .Rejected }
+    InboxConfig { incoming: incoming.clone(), state: state.clone(), maximum, address: ip, origin: origin.clone() }
+}
+
+priv fn inbox_roots(config: InboxConfig) needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let trust = trust_directory(config.state)?
+    defer trust.close_quiet()
+    let media = directory(config.incoming, 0)?
+    defer media.close_quiet()
+    let a = std.sys.stat_meta(trust.borrow().fstat()?)
+    let stat = media.borrow().fstat()?
+    let b = std.sys.stat_meta(stat)
+    if a.file_id().is_none() || b.file_id().is_none() || a.file_id() == b.file_id() ||
+        (b.mode & 0o777) != 0o700 || std.os.current_euid() != .Some(std.sys.stat_uid(stat)) { fail .File }
+}
+
+priv fn route_counts(description: webrtc.sdp.Description) -> str {
+    let mapped: u64 = 0
+    for c in description.candidates { if c.kind == .ServerReflexive { mapped += 1 } }
+    "${description.candidates.len()}, $mapped"
+}
+
+priv fn inbox_session(config: InboxConfig, host: ice.Candidate, fd: std.os.Fd,
+    mut session: dtls.openssl.Session, answer: webrtc.sdp.Description, hello: DeviceOffer)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, dtls.openssl.Sys }
+    fails { Failure, std.sys.IoError, std.os.Errno, dtls.openssl.Error, webrtc.sdp.Error,
+        webrtc.data.Error, ice.Error, stun.Error, sctp.Error } {
+    inbox_authorize(config.state, hello.device)?
+    let offer = webrtc.sdp.parse(hello.offer)?
+    session.start(answer.role(offer)?, offer.fingerprint)?
+    let mode = if config.address == std.sys.Ipv4Addr.LOCALHOST { Reach.Local } else { Reach.Inbox }
+    let t = direct_transport(mode, host, answer, offer)?
+    if config.discovery { seed_checks(mut t.agent, host, offer.candidates)? }
+    if !config.origin.is_empty() {
+        std.sys.Stdio.write_out("ICE candidates (total, mapped) · inbox ${route_counts(answer)} · sender ${route_counts(offer)}.\n")?
+    }
+    let association = establish(mut t, fd, mut session, offer.port)?
+    inbox_transfer(mut t, fd, mut session, mut association, config, hello.device)?
+}
+
+priv fn serve_inbox(config: InboxConfig, state: std.sync.Shared<std.sync.Mutex<InboxGate>>)
+    needs { http.App, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, dtls.openssl.Sys }
+    fails { Failure, std.sys.IoError, std.os.Errno, dtls.openssl.Error, webrtc.sdp.Error, http.RouteConflict } {
+    inbox_roots(config)?
+    let page = inbox_page()
+    let .Some(policy) = blooddrop.signal.page_policy(page) else { fail Failure.Rejected }
+    std.sync.Shared.with_mutex(state, { mut gate =>
+        gate.origin = config.origin.clone()
+        gate.root = config.state.clone()
+        gate.page = page.clone()
+        gate.policy = policy.clone()
+    })
+    let listener = http.listen_on(http.LOOPBACK, INBOX_HTTP)?
+    defer std.sys.Net.close_quiet(move listener)
+    let address = std.sys.SocketAddr.v4(config.address, INBOX_UDP)
+    let host = ice.Candidate.new(address, .Host, 65535)
+    let first = true
+    loop {
+        // One writer per instance. Use a fresh socket, ICE credentials,
+        // certificate and challenge for the next file even after failure.
+        let fd = std.sys.bind_udp(address)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let session = dtls.openssl.Session.new(1280)?
+        defer dtls.openssl.Session.close(move session)
+        let answer = direct_answer(host, session.fingerprint())?
+        answer.max_message_size = 16384
+        if first {
+            std.sys.Stdio.write_out("BloodDrop inbox http://127.0.0.1:8787/ · direct WebRTC · one file at a time\n")?
+            first = false
+        }
+        let hello = await_sender(listener, state, answer.text()?)?
+        let accepted = try {
+            inbox_session(config, host, fd, mut session, answer, hello)?
+            "Ready for the next file."
+        } catch {
+            Failure.Timeout => "Session timed out.",
+            Failure.Cancelled | Failure.Disconnected => "Disconnected. Resend the same file to resume.",
+            Failure.File => "Inbox conflict, verification failure or storage error.",
+            Failure.Rejected => "Session no longer authorized or invalid transfer.",
+            other => {
+                std.sys.Stdio.eprintln("Transfer interrupted. Check connection and storage.")
+                continue
+            },
+        }
+        std.sys.Stdio.write_out("$accepted\n")?
+    }
+}
+
+priv const INBOX_USAGE: str = "Usage: blooddrop-inbox pair [device] | setup | serve [IPv4 [https://host[:port]]] | trust <label> | devices | revoke <label> | phone-page | --version"
+
+/// The Linux operator commands never accept a device secret in argv.
+pub fn inbox_command(args: [str], gate: std.sync.Shared<std.sync.Mutex<InboxGate>>, origin: str) -> u8
+    needs { http.App, http.Client, std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Stdio, std.sys.Fs, dtls.openssl.Sys } {
+    if !(std.os.target() is .Linux) {
+        std.sys.Stdio.eprintln("The headless inbox requires Linux.")
+        return 2
+    }
+    let reason = try {
+        if args.is_empty() || (args.len() == 1 && args[0] == "--help") {
+            std.sys.Stdio.write_out("$INBOX_USAGE\n")?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "--version" {
+            std.sys.Stdio.write_out("$INBOX_VERSION\n")?
+            return 0
+        }
+        if args.len() == 1 && args[0] == "phone-page" {
+            std.sys.Stdio.write_out(phone_page())?
+            return 0
+        }
+        let state = inbox_path("BLOOD_INBOX_STATE", "state")?
+        if args.len() == 1 && args[0] == "setup" {
+            inbox_setup(state, inbox_path("BLOOD_INBOX_DIR", "incoming")?)?
+        } else if args.len() == 2 && args[0] == "trust" {
+            let secret = trust_add(state, args[1])?
+            defer std.text.zeroize(mut secret)
+            std.sys.Stdio.write_out(secret)?
+            std.sys.Stdio.write_out("\n")?
+        } else if args.len() == 2 && args[0] == "revoke" {
+            trust_revoke(state, args[1])?
+        } else if args.len() == 1 && args[0] == "devices" {
+            for label in trust_list(state)? { std.sys.Stdio.write_out("$label\n")? }
+        } else {
+            let incoming = inbox_path("BLOOD_INBOX_DIR", "incoming")?
+            let limit = std.sys.Env.var("BLOOD_INBOX_MAX_BYTES") ?? "9007199254740991"
+            if args[0] == "pair" && args.len() <= 2 {
+                let label = if args.len() == 2 { args[1] } else { "phone" }
+                if !device_label(label) { fail Failure.Rejected }
+                let config = inbox_config(["serve"], state, incoming, limit)?
+                return phone_pair(move config, origin, label)?
+            }
+            let config = inbox_config(args, state, incoming, limit)?
+            serve_inbox(config, gate)?
+        }
+        return 0
+    } catch {
+        Failure.Address => "Use loopback or a reachable local IPv4 address with an exact trusted HTTPS origin.",
+        Failure.File => "Choose separate private, operator-owned state and inbox directories (mode 0700).",
+        Failure.Rejected => INBOX_USAGE,
+        Failure.Timeout => "The pairing service timed out. Run pair again to get a fresh QR code.",
+        Failure.Cancelled | Failure.Disconnected => "Disconnected. Run pair again with the same device to resume.",
+        Failure.Transfer => "The transfer did not finish. Use the same Wi-Fi and try again. Relaying is disabled.",
+        std.os.Errno { .. } => "Check directory permissions, device label and whether the device already exists.",
+        other => {
+            std.sys.Stdio.eprintln("Could not start the inbox. Check the ports, OpenSSL and local storage.")
+            return 1
+        },
+    }
+    std.sys.Stdio.eprintln(reason)
+    1
+}

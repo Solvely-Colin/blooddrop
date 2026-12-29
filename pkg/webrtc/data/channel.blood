@@ -1,0 +1,162 @@
+namespace webrtc.data
+
+@derive(Copy, Eq)
+pub enum Role {
+    Client
+    Server
+}
+
+@derive(Copy, Eq)
+pub enum State {
+    Idle
+    Connecting
+    Open
+    Closing
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidStream
+    InvalidState
+    InvalidLimits
+    InvalidOpen
+    Protocol
+    TooLarge
+    WouldBlock
+    InvalidText
+    InvalidRelease
+}
+
+/// Both limits are in bytes. The receive limit also applies before reassembly in the transport.
+@derive(Copy)
+pub struct Limits {
+    pub send: u64
+    pub receive: u64
+    pub capacity: u64
+}
+
+pub struct Channel {
+    priv local: bool
+    priv state: State
+    priv pending_ack: bool
+    priv options: Option<webrtc.dcep.Open>
+    priv limits: Limits
+    priv window: u64
+    priv buffered: u64
+}
+
+/// One instance per unused bidirectional SCTP stream. Role is the local DTLS role.
+pub fn Channel.new(role: Role, stream: u16, limits: Limits) -> Channel fails { Error } {
+    if stream == 65535 { fail .InvalidStream }
+    if limits.send == 0 || limits.receive == 0 || limits.capacity < limits.send {
+        fail .InvalidLimits
+    }
+    Channel {
+        local: (stream % 2 == 0) == (role == .Client),
+        state: .Idle,
+        pending_ack: false,
+        options: .None,
+        limits: limits,
+        window: limits.capacity,
+        buffered: 0,
+    }
+}
+
+pub fn Channel.state(c: Channel) -> State { c.state }
+
+pub fn Channel.options(c: Channel) -> Option<view webrtc.dcep.Open> from { c } {
+    let .Some(options) = c.options else { return .None }
+    .Some(options)
+}
+
+/// Submit the result reliably and in order with PPID 50 before reserving data.
+pub fn Channel.open(mut c: Channel, move options: webrtc.dcep.Open) -> Vec<u8> fails { Error } {
+    if c.state != .Idle { fail .InvalidState }
+    if !c.local { fail .InvalidStream }
+    let message: webrtc.dcep.Message = .Open(move options)
+    let .Ok(bytes) = try webrtc.dcep.encode(message) else { fail .InvalidOpen }
+    let .Open(config) = move message else { fail .InvalidOpen }
+    c.options = .Some(move config)
+    c.pending_ack = true
+    c.state = .Connecting
+    bytes
+}
+
+/// Accepted carries the reliable, ordered PPID 50 reply for the same stream.
+pub enum Event {
+    Accepted(Vec<u8>)
+    Acknowledged
+    Text
+    Binary
+    EmptyText
+    EmptyBinary
+}
+
+priv fn control(mut c: Channel, bytes: [u8]) -> Event fails { Error } {
+    let .Ok(message) = try webrtc.dcep.decode(bytes) else { fail .Protocol }
+    match move message {
+        .Open(options) => {
+            if c.local || c.state != .Idle { fail .Protocol }
+            let .Ok(ack) = try webrtc.dcep.encode(.Ack) else { fail .Protocol }
+            c.options = .Some(move options)
+            c.state = .Open
+            .Accepted(move ack)
+        },
+        .Ack => {
+            if !c.pending_ack { fail .Protocol }
+            c.pending_ack = false
+            c.state = .Open
+            .Acknowledged
+        },
+    }
+}
+
+priv fn classify(mut c: Channel, ppid: u32, ordered: bool, bytes: [u8]) -> Event fails { Error } {
+    if ppid == 50 {
+        if !ordered { fail .Protocol }
+        return control(mut c, bytes)?
+    }
+    let .Some(options) = c.options() else { fail .Protocol }
+    if options.ordered && !ordered { fail .Protocol }
+    if bytes.len() > c.limits.receive { fail .TooLarge }
+    let event: Event = match ppid {
+        51 => {
+            if bytes.len() == 0 { fail .Protocol }
+            std.bytes.validate_utf8(bytes) catch { std.Malformed => fail .InvalidText }
+            .Text
+        },
+        53 => {
+            if bytes.len() == 0 { fail .Protocol }
+            .Binary
+        },
+        56 => .EmptyText,
+        57 => .EmptyBinary,
+        _ => fail .Protocol,
+    }
+    // User data can overtake the ACK on an unordered channel (RFC 8832 section 6).
+    c.state = .Open
+    event
+}
+
+/// Pass one complete message. On a peer error, request an outgoing reset.
+/// Text and Binary refer to the caller's bytes. Ignore the bytes for empty events.
+pub fn Channel.receive(mut c: Channel, ppid: u32, ordered: bool, bytes: [u8]) -> Event fails { Error } {
+    if c.state == .Closing || c.state == .Closed { fail .InvalidState }
+    errdefer { c.state = .Closing }
+    classify(mut c, ppid, ordered, bytes)?
+}
+
+/// Request an outgoing reset once, also when the peer initiates closure.
+pub fn Channel.close(mut c: Channel) -> bool {
+    if c.state == .Closing || c.state == .Closed { return false }
+    c.state = .Closing
+    true
+}
+
+/// Call only after both SCTP stream resets complete. Reuse requires a fresh channel.
+pub fn Channel.finish_reset(mut c: Channel) fails { Error } {
+    if c.state != .Closing { fail .InvalidState }
+    c.buffered = 0
+    c.state = .Closed
+}

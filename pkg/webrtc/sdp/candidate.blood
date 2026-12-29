@@ -1,0 +1,130 @@
+namespace webrtc.sdp
+
+pub enum Address {
+    Numeric(std.sys.SocketAddr)
+    Mdns { name: str, port: u16 }
+}
+
+pub struct Candidate {
+    pub foundation: str
+    pub priority: u32
+    pub kind: ice.Kind
+    pub address: Address
+    pub related: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn alpha_digit(ch: u8) -> bool {
+    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+priv fn token(value: str, foundation: bool) -> bool {
+    if value.len() == 0 || value.len() > 32 { return false }
+    for i in 0..value.len() {
+        let ch = value.byte(i)
+        if alpha_digit(ch) { continue }
+        if foundation && (ch == 43 || ch == 47) { continue }
+        if !foundation && (ch == 45 || ch == 95 || ch == 46) { continue }
+        return false
+    }
+    true
+}
+
+priv fn mdns_name(name: str) -> bool {
+    if name.len() < 7 || name.len() > 69 || !name.ends_with(".local") ||
+        !alpha_digit(name.byte(0)) || !alpha_digit(name.byte(name.len() - 7)) { return false }
+    for i in 0..name.len() - 6 {
+        if !alpha_digit(name.byte(i)) && name.byte(i) != 45 { return false }
+    }
+    true
+}
+
+priv fn endpoint(ip: str, port: str) -> std.sys.SocketAddr fails { Error } {
+    let n = decimal(port, 65535)?
+    let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, n.to_u16()) else { fail .Candidate }
+    if addr.scope_id() != 0 { fail .Candidate }
+    addr
+}
+
+priv fn routable(addr: std.sys.SocketAddr) -> bool {
+    if addr.port() == 0 || addr.scope_id() != 0 { return false }
+    match addr {
+        .V4 { ip, .. } => ip.bits() >> 24 != 0 && ip.bits() >> 24 < 224,
+        .V6 { ip, .. } => ip != std.sys.Ipv6Addr.UNSPECIFIED && ip.octets()[0] != 255,
+    }
+}
+
+priv fn valid_candidate(c: Candidate) -> bool {
+    if !token(c.foundation, true) || c.priority == 0 || c.priority > 0x7fffffff ||
+        c.kind == .PeerReflexive { return false }
+    if c.related is .Some(addr) && (c.kind == .Host || addr.scope_id() != 0) { return false }
+    match c.address {
+        .Numeric(addr) => routable(addr),
+        .Mdns { name, port } => c.kind == .Host && port > 0 && mdns_name(name),
+    }
+}
+
+/// Parse a UDP ICE candidate value without the "a=candidate:" prefix.
+pub fn Candidate.parse(value: str) -> Candidate from {} fails { Error } {
+    if value.len() > 2048 || !printable(value) { fail .Candidate }
+    let f = value.split(" ")
+    if f.len() < 8 || f.len() % 2 != 0 || f[1] != "1" || (f[2] != "UDP" && f[2] != "udp") ||
+        f[6] != "typ" { fail .Candidate }
+    let kind: ice.Kind = match f[7] {
+        "host" => .Host,
+        "srflx" => .ServerReflexive,
+        "relay" => .Relay,
+        _ => fail .Candidate,
+    }
+    let address: Address = if mdns_name(f[4]) {
+        .Mdns { name: f[4].clone(), port: decimal(f[5], 65535)?.to_u16() }
+    } else { .Numeric(endpoint(f[4], f[5])?) }
+    let related: Option<std.sys.SocketAddr> = .None
+    let i: u64 = 8
+    while i < f.len() {
+        if f[i] == "raddr" {
+            if related.is_some() || i + 3 >= f.len() || f[i + 2] != "rport" { fail .Candidate }
+            related = .Some(endpoint(f[i + 1], f[i + 3])?)
+            i += 4
+        } else {
+            if f[i] == "rport" || f[i] == "typ" || f[i].len() == 0 || f[i + 1].len() == 0 { fail .Candidate }
+            i += 2
+        }
+    }
+    let candidate = Candidate {
+        foundation: f[0].clone(), priority: decimal(f[3], 0x7fffffff)?.to_u32(),
+        kind: kind, address: address, related: related,
+    }
+    if !valid_candidate(candidate) { fail .Candidate }
+    candidate
+}
+
+/// Resolve mDNS separately on the local network. Never look up a name while parsing.
+pub fn Candidate.endpoint(c: Candidate, resolved: Option<std.sys.IpAddr>) -> ice.Candidate fails { Error } {
+    if !valid_candidate(c) { fail .Candidate }
+    let address = match c.address {
+        .Numeric(addr) => addr,
+        .Mdns { port, .. } => {
+            let .Some(ip) = resolved else { fail .Candidate }
+            std.sys.SocketAddr.from_ip(ip, port)
+        },
+    }
+    if !routable(address) { fail .Candidate }
+    ice.Candidate { address: address, priority: c.priority, kind: c.kind }
+}
+
+pub fn Candidate.text(c: Candidate) -> str fails { Error } {
+    if !valid_candidate(c) { fail .Candidate }
+    let endpoint = match c.address {
+        .Numeric(addr) => "${addr.ip().text()} ${addr.port()}",
+        .Mdns { name, port } => "$name $port",
+    }
+    let kind = match c.kind {
+        .Host => "host",
+        .Relay => "relay",
+        .ServerReflexive => "srflx",
+        .PeerReflexive => fail .Candidate,
+    }
+    let line = "${c.foundation} 1 UDP ${c.priority} $endpoint typ $kind"
+    if c.related is .Some(addr) { line.push(" raddr ${addr.ip().text()} rport ${addr.port()}") }
+    line
+}

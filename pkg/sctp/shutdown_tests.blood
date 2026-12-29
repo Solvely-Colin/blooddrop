@@ -1,0 +1,52 @@
+namespace sctp
+
+test "shutdown drains, retries a lost ack and repeats a lost complete" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.send(53, b"final")?
+    a.shutdown()
+    assert (try a.send(53, b"extra")) is .Err(.Closing)
+    assert a.state() == .Draining && a.available() == 0
+    let last = packet(mut a, 0)?
+    assert last[12] == 0
+    b.receive(last.view_of(), 1)?
+    let ack = packet(mut b, 2)?
+    a.receive(ack.view_of(), 3)?
+    let shutdown = packet(mut a, 4)?
+    assert shutdown[12] == 7 && a.state() == .ShutdownSent
+    b.receive(shutdown.view_of(), 5)?
+    let response = packet(mut b, 6)?
+    assert response[12] == 8 && b.state() == .ShutdownAckSent
+    assert a.deadline() == .Some(1004)
+    assert a.poll(1003)? is .None
+    assert packet(mut a, 1004)? == shutdown
+    let again = packet(mut b, 1006)?
+    a.receive(again.view_of(), 1007)?
+    let complete = packet(mut a, 1008)?
+    assert complete[12] == 14 && a.state() == .Closed
+    a.receive(again.view_of(), 1009)?
+    assert packet(mut a, 1010)? == complete
+    b.receive(complete.view_of(), 1011)?
+    assert b.state() == .Closed && b.deadline() is .None
+    let out = Vec.new<u8>()
+    assert b.read(mut out)? == .Some(53)
+    assert std.bytes.eq(out.view_of(), b"final")
+}
+
+test "simultaneous shutdown converges" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.shutdown()
+    b.shutdown()
+    let first = packet(mut a, 0)?
+    let second = packet(mut b, 0)?
+    a.receive(second.view_of(), 1)?
+    b.receive(first.view_of(), 1)?
+    let left = packet(mut a, 2)?
+    let right = packet(mut b, 2)?
+    a.receive(right.view_of(), 3)?
+    b.receive(left.view_of(), 3)?
+    assert packet(mut a, 4)?[12] == 14
+    assert packet(mut b, 4)?[12] == 14
+    assert a.state() == .Closed && b.state() == .Closed
+}

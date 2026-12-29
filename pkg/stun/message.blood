@@ -1,0 +1,177 @@
+namespace stun
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidPacket
+    InvalidAddress
+    MissingAttribute
+    Integrity
+    Fingerprint
+    TooLarge
+    Unrelated
+    TimedOut
+    Rejected
+}
+
+/// Supply 96 fresh random bits per transaction. Retransmissions use the original ID.
+@derive(Copy, Eq)
+pub struct Id {
+    pub high: u64
+    pub low: u32
+}
+
+@derive(Copy)
+pub struct Packet {
+    pub kind: u16
+    pub id: Id
+    priv bytes: [u8]
+    priv end: u64
+    priv integrity: bool
+    priv fingerprint: bool
+}
+
+priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn fingerprint(bytes: [u8]) -> u32 { std.hash.crc32(bytes) ^ 0x5354554e }
+
+/// Validate a single UDP frame, including a final FINGERPRINT when present.
+/// Only authenticated-prefix attributes are exposed when MESSAGE-INTEGRITY is present.
+pub fn decode(bytes: [u8]) -> Packet from { bytes } fails { Error } {
+    if bytes.len() < 20 || bytes[0] >= 64 || std.bytes.load_u32_be(bytes, 4) != 0x2112a442 ||
+        std.bytes.load_u16_be(bytes, 2).to_u64() + 20 != bytes.len() { fail .InvalidPacket }
+    let end = bytes.len()
+    let integrity = false
+    let check = false
+    let pos: u64 = 20
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 { fail .InvalidPacket }
+        let tag = std.bytes.load_u16_be(bytes, pos)
+        let size = std.bytes.load_u16_be(bytes, pos + 2).to_u64()
+        let next = pos + 4 + padded(size)
+        if next > bytes.len() { fail .InvalidPacket }
+        if tag == 0x8028 {
+            if size != 4 || next != bytes.len() ||
+                fingerprint(bytes[0..pos]) != std.bytes.load_u32_be(bytes, pos + 4) { fail .Fingerprint }
+            end = std.num.min(end, pos)
+            check = true
+        } else if integrity || tag == 0x001c {
+            fail .Integrity
+        } else if tag == 8 {
+            if size != 20 { fail .Integrity }
+            end = pos
+            integrity = true
+        }
+        pos = next
+    }
+    Packet {
+        kind: std.bytes.load_u16_be(bytes, 0),
+        id: Id { high: std.bytes.load_u64_be(bytes, 8), low: std.bytes.load_u32_be(bytes, 16) },
+        bytes: bytes, end: end, integrity: integrity, fingerprint: check,
+    }
+}
+
+pub fn Packet.has_fingerprint(p: Packet) -> bool { p.fingerprint }
+pub fn Packet.has_integrity(p: Packet) -> bool { p.integrity }
+
+/// Reuse scratch across requests. Verification never modifies the input datagram.
+pub fn Packet.verify(p: Packet, key: [u8], mut scratch: Vec<u8>) fails { Error } {
+    if !p.integrity || key.len() == 0 { fail .Integrity }
+    scratch.clear()
+    scratch.push_bytes(p.bytes[0..p.end])
+    scratch.put_u16_be(2, (p.end + 4).to_u16())
+    if !std.crypto.hmac_sha1_verify(key, scratch.view_of(), p.bytes[p.end + 4..p.end + 24]) {
+        fail .Integrity
+    }
+}
+
+pub fn Packet.attribute(p: Packet, tag: u16) -> Option<[u8]> from { p } {
+    let .Some(start) = p.offset(tag) else { return .None }
+    let n = std.bytes.load_u16_be(p.bytes, start - 2).to_u64()
+    .Some(p.bytes[start..start + n])
+}
+
+/// Byte offset of the value in the original datagram, for borrowed protocol payloads.
+pub fn Packet.offset(p: Packet, tag: u16) -> Option<u64> {
+    let pos: u64 = 20
+    while pos < p.end {
+        let n = std.bytes.load_u16_be(p.bytes, pos + 2).to_u64()
+        if std.bytes.load_u16_be(p.bytes, pos) == tag { return .Some(pos + 4) }
+        pos += 4 + padded(n)
+    }
+    .None
+}
+
+pub fn Packet.number(p: Packet, tag: u16) -> u32 fails { Error } {
+    let .Some(value) = p.attribute(tag) else { fail .MissingAttribute }
+    if value.len() != 4 { fail .InvalidPacket }
+    std.bytes.load_u32_be(value, 0)
+}
+
+pub fn Packet.error_code(p: Packet) -> u16 fails { Error } {
+    let .Some(value) = p.attribute(9) else { fail .MissingAttribute }
+    if value.len() < 4 || value[2] < 3 || value[2] > 6 || value[3] > 99 { fail .InvalidPacket }
+    value[2].to_u16() * 100 + value[3].to_u16()
+}
+
+/// Reusable writer. Call start before building another datagram.
+pub struct Writer {
+    priv bytes: Vec<u8>
+    priv sealed: bool
+}
+
+pub fn Writer.new() -> Writer { Writer { bytes: Vec.with_capacity<u8>(512), sealed: true } }
+
+pub fn Writer.start(mut w: Writer, kind: u16, id: Id) fails { Error } {
+    if kind >= 0x4000 { fail .InvalidPacket }
+    w.bytes.clear()
+    w.bytes.push_u16_be(kind)
+    w.bytes.push_u16_be(0)
+    w.bytes.push_u32_be(0x2112a442)
+    w.bytes.push_u64_be(id.high)
+    w.bytes.push_u32_be(id.low)
+    w.sealed = false
+}
+
+priv fn field(mut w: Writer, tag: u16, n: u64) fails { Error } {
+    if w.sealed { fail .InvalidPacket }
+    if n > 65535 || w.bytes.len() + padded(n) + 4 > 65507 { fail .TooLarge }
+    w.bytes.push_u16_be(tag)
+    w.bytes.push_u16_be(n.to_u16())
+}
+
+pub fn Writer.add(mut w: Writer, tag: u16, bytes: [u8]) fails { Error } {
+    if tag == 8 || tag == 0x8028 || tag == 0x001c { fail .InvalidPacket }
+    field(mut w, tag, bytes.len())?
+    w.bytes.push_bytes(bytes)
+    while w.bytes.len() % 4 != 0 { w.bytes.push(0) }
+}
+
+pub fn Writer.number(mut w: Writer, tag: u16, value: u32) fails { Error } {
+    field(mut w, tag, 4)?
+    w.bytes.push_u32_be(value)
+}
+
+pub fn Writer.tie_breaker(mut w: Writer, controlling: bool, value: u64) fails { Error } {
+    field(mut w, if controlling { 0x802a } else { 0x8029 }, 8)?
+    w.bytes.push_u64_be(value)
+}
+
+/// An empty key omits MESSAGE-INTEGRITY. The result borrows the writer.
+pub fn Writer.finish(mut w: Writer, key: [u8], check: bool) -> [u8] from { w } fails { Error } {
+    if w.sealed { fail .InvalidPacket }
+    let size = w.bytes.len() + (if key.len() > 0 { 24 } else { 0 }) + (if check { 8 } else { 0 })
+    if size > 65507 { fail .TooLarge }
+    if key.len() > 0 {
+        w.bytes.put_u16_be(2, (w.bytes.len() + 4).to_u16())
+        let mac = std.crypto.hmac_sha1(key, w.bytes.view_of())
+        field(mut w, 8, 20)?
+        w.bytes.push_bytes(mac)
+    }
+    w.bytes.put_u16_be(2, (size - 20).to_u16())
+    if check {
+        let crc = fingerprint(w.bytes.view_of())
+        w.number(0x8028, crc)?
+    }
+    w.sealed = true
+    w.bytes.view_of()
+}

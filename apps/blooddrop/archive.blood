@@ -1,0 +1,63 @@
+namespace blooddrop
+
+/// Package verified blobs with the already validated, unique transfer paths.
+/// Only a bounded CRC window and the ZIP metadata cross the WebAssembly ABI.
+priv const ARCHIVE: str = r###"
+async function zipFiles(files,onProgress,signal){
+ const check=()=>{if(signal?.aborted)throw signal.reason??new DOMException('Cancelled','AbortError')};
+ check();
+ const e=(await engine()).wasm;
+ check();
+ if(!Array.isArray(files)||files.length>e.drop_queue_limit(0))throw Error();
+ const nameLimit=e.drop_queue_limit(2);
+ const encoder=new TextEncoder(),parts=[],directory=[];
+ let total=0,done=0,offset=0n,centralSize=0n;
+ const entries=files.map(({path,blob})=>{
+  if(typeof path!=='string'||!path.length||path.length>nameLimit||!(blob instanceof Blob))throw Error();
+  const name=encoder.encode(path);
+  total+=blob.size;
+  if(name.length>nameLimit||!Number.isSafeInteger(total))throw Error();
+  return {name,blob};
+ });
+ const capacity=1048576,p=e.blood_alloc(capacity,16)>>>0;
+ if(!p)throw Error();
+ const out=p+nameLimit,limit=capacity-nameLimit;
+ try{
+  onProgress?.(0,total);
+  for(let i=0;i<entries.length;i++){
+   if(i&&i%64===0)await new Promise(resolve=>setTimeout(resolve,0));
+   check();
+   const {name,blob}=entries[i];
+   let crc=0;
+   for(let at=0;at<blob.size;at+=capacity){
+    check();
+    const n=Math.min(capacity,blob.size-at);
+    const bytes=await blob.slice(at,at+n).arrayBuffer();
+    check();
+    if(bytes.byteLength!==n)throw Error();
+    new Uint8Array(e.memory.buffer,p,n).set(new Uint8Array(bytes));
+    crc=e.drop_zip_crc(crc,p,n)>>>0;
+    done+=n;onProgress?.(done,total);
+   }
+   new Uint8Array(e.memory.buffer,p,name.length).set(name);
+   const n=e.drop_zip_entry(p,name.length,BigInt(blob.size),crc,offset,out,limit)>>>0;
+   if(n<=4||n>limit)throw Error();
+   const length=new DataView(e.memory.buffer,out,4).getUint32(0,true);
+   if(!length||length+4>=n)throw Error();
+   const frame=new Uint8Array(e.memory.buffer,out,n);
+   parts.push(frame.slice(4,4+length),blob);
+   directory.push(frame.slice(4+length));
+   offset+=BigInt(length)+BigInt(blob.size);
+   centralSize+=BigInt(n-4-length);
+  }
+  check();
+  const n=e.drop_zip_end(entries.length,centralSize,offset,out,limit)>>>0;
+  if(!n||n>limit||offset+centralSize+BigInt(n)>BigInt(Number.MAX_SAFE_INTEGER))throw Error();
+  const end=new Uint8Array(e.memory.buffer,out,n).slice();
+  return new Blob([...parts,...directory,end],{type:'application/zip'});
+ }finally{
+  new Uint8Array(e.memory.buffer,p,capacity).fill(0);
+  e.blood_free(p,capacity);
+ }
+}
+"###

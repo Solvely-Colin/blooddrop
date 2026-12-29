@@ -1,0 +1,181 @@
+namespace sctp
+
+priv fn config(client: bool) -> Config {
+    let a = Endpoint { port: 5000, tag: 0x11223344, initial_tsn: 0xfffffffe }
+    let b = Endpoint { port: 5001, tag: 0x12345678, initial_tsn: 70 }
+    Config {
+        local: if client { a } else { b }, peer: if client { b } else { a },
+        stream: 0, mtu: 1200, slots: 32, peer_window: 37504, ipv6: false,
+    }
+}
+
+priv fn packet(mut a: Association, now: u64) -> Vec<u8> fails { Error } {
+    let .Some(bytes) = a.poll(now)? else { fail .WouldBlock }
+    let out = Vec.new<u8>()
+    out.push_bytes(bytes)
+    out
+}
+
+test "timeout retransmits identical bytes, backs off and skips ambiguous RTT samples" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.send(53, b"chunk")?
+    let original = packet(mut a, 0)?
+    assert a.deadline() == .Some(1000)
+    assert a.poll(999)? is .None
+    assert packet(mut a, 1000)? == original
+    assert a.congestion_window() == 1188
+    assert a.deadline() == .Some(3000)
+    assert a.retransmissions() == 1
+    b.receive(original.view_of(), 1001)?
+    let ack = packet(mut b, 1001)?
+    a.receive(ack.view_of(), 1002)?
+    assert a.buffered() == 0 && a.deadline() == .None
+    assert a.tx.smoothed == 0
+    assert (try a.poll(999)) is .Err(.InvalidTime)
+}
+
+test "a missing fragment triggers fast retransmit across TSN wrap, even with duplicate SACKs" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    let data = Vec.filled<u8>(4681, 92)
+    data[0] = 1
+    data[4680] = 2
+    a.send(53, data.view_of())?
+    let lost = packet(mut a, 0)?
+    let out = Vec.new<u8>()
+    for i in 1..4 {
+        let next = packet(mut a, i)?
+        b.receive(next.view_of(), i)?
+        assert b.read(mut out)? is .None
+        let ack = packet(mut b, i)?
+        a.receive(ack.view_of(), i)?
+        a.receive(ack.view_of(), i)?
+        assert a.tx.ring[0].missing == i
+    }
+    assert packet(mut a, 5)? == lost
+    b.receive(lost.view_of(), 6)?
+    assert b.read(mut out)? == .Some(53)
+    assert out == data
+    b.receive(lost.view_of(), 7)?
+    assert b.read(mut out)? is .None
+    let ack = packet(mut b, 7)?
+    a.receive(ack.view_of(), 8)?
+    assert a.buffered() == 0 && a.retransmissions() == 1
+}
+
+test "invalid packets and out-of-range SACKs never release data" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.send(53, b"ok")?
+    let data = packet(mut a, 0)?
+    for n in 0..data.len() {
+        assert (try b.receive(data.slice(0, n), 1)) is .Err(_)
+    }
+    assert (try a.receive(data.view_of(), 1)) is .Err(.WrongAssociation)
+    data[28] = 0
+    assert (try b.receive(data.view_of(), 1)) is .Err(.BadChecksum)
+    assert b.poll(1)? is .None
+    data[28] = 111
+    b.receive(data.view_of(), 2)?
+    let ack = packet(mut b, 2)?
+    ack.put_u32_be(16, 1)
+    ack.put_u32_le(8, 0)
+    seal(mut ack)
+    assert (try a.receive(ack.view_of(), 2)) is .Err(.InvalidPacket)
+    assert a.buffered() == 2
+}
+
+test "full queue rejects multi-fragment message atomically" {
+    let a = Association.established(config(true))?
+    let data = Vec.filled<u8>(1173, 0)
+    for i in 0..31 { a.send(53, b"x")? }
+    assert a.available() == 1172
+    assert (try a.send(53, data.view_of())) is .Err(.WouldBlock)
+    assert a.buffered() == 31
+    assert (try a.send(53, b"")) is .Err(.InvalidPacket)
+    let invalid = config(true)
+    invalid.mtu = 0
+    assert (try Association.established(invalid)) is .Err(.InvalidConfig)
+}
+
+test "route migration resets congestion and ignores old RTT samples without discarding data" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    let payload = Vec.filled<u8>(4688, 7)
+    a.send(53, payload.view_of())?
+    for i in 0..4 {
+        let bytes = packet(mut a, 0)?
+        b.receive(bytes.view_of(), 2)?
+    }
+    let ack = packet(mut b, 2)?
+    a.receive(ack.view_of(), 4)?
+    assert a.congestion_window() > 4404 && a.tx.smoothed == 4
+    a.send(53, b"pending")?
+    let sent = packet(mut a, 5)?
+    a.reset_path(true, 6)?
+    assert a.congestion_window() == 4344 && a.buffered() == 7
+    assert a.deadline() == .Some(1006)
+    b.receive(sent.view_of(), 100)?
+    let delayed = packet(mut b, 100)?
+    a.receive(delayed.view_of(), 200)?
+    assert a.buffered() == 0 && a.tx.smoothed == 0
+    a.send(53, b"new")?
+    let fresh = packet(mut a, 201)?
+    b.receive(fresh.view_of(), 301)?
+    let latest = packet(mut b, 301)?
+    a.receive(latest.view_of(), 401)?
+    assert a.tx.smoothed == 200
+}
+
+test "zero window allows a single probe and blocks the rest until credit returns" {
+    let c = config(true)
+    c.peer_window = 0
+    let a = Association.established(c)?
+    let b = Association.established(config(false))?
+    a.send(53, b"a")?
+    a.send(53, b"b")?
+    let first = packet(mut a, 0)?
+    assert a.poll(1)? is .None
+    assert packet(mut a, 1000)? == first
+    assert a.congestion_window() == 4404
+    b.receive(first.view_of(), 1001)?
+    let reply = packet(mut b, 1001)?
+    a.receive(reply.view_of(), 1002)?
+    assert a.poll(1002)? is .Some(_)
+}
+
+test "disjoint gap reports never mark the hole between them delivered" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    for i in 0..4 { a.send(53, b"x")? }
+    for i in 0..4 {
+        let next = packet(mut a, i)?
+        if i % 2 == 1 { b.receive(next.view_of(), i)? }
+    }
+    let report = packet(mut b, 4)?
+    a.receive(report.view_of(), 5)?
+    assert !a.tx.ring[0].acknowledged && a.tx.ring[1].acknowledged
+    assert !a.tx.ring[2].acknowledged && a.tx.ring[3].acknowledged
+    assert a.tx.outstanding == 40
+}
+
+test "a lost burst recovers one reliable fragment per cumulative ACK after timeout" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    let data = Vec.filled<u8>(4600, 82)
+    a.send(53, data.view_of())?
+    for i in 0..4 { let _ = packet(mut a, 0)? }
+    assert a.poll(999)? is .None
+    for i in 0..4 {
+        let now = 1000 + 2 * i
+        let retry = packet(mut a, now)?
+        assert a.poll(now)? is .None
+        b.receive(retry.view_of(), now)?
+        let ack = packet(mut b, now + 1)?
+        a.receive(ack.view_of(), now + 1)?
+    }
+    let out = Vec.new<u8>()
+    assert b.read(mut out)? == .Some(53)
+    assert out == data && a.buffered() == 0 && a.retransmissions() == 4
+}

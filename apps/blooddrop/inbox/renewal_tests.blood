@@ -1,0 +1,29 @@
+namespace blooddrop
+
+test "inbox issues at most three unused invitations" {
+    let .Some(second) = phone_next(FIRST_SCAN, .Idle)? else { assert false; return }
+    let .Some(last) = phone_next(second, .Idle)? else { assert false; return }
+    assert second is .Scan && last is .Scan
+    assert (try phone_next(last, .Idle)) is .Err(.Timeout)
+}
+
+test "inbox accepted offers never return to QR scanning" {
+    let .Some(renewed) = phone_next(FIRST_SCAN, .Idle)? else { assert false; return }
+    let .Some(sent) = phone_next(renewed, .Sent)? else { assert false; return }
+    assert sent is .More
+    assert phone_next(sent, .Idle)?.is_none()
+    let .Some(retry) = phone_next(renewed, .Interrupted)? else { assert false; return }
+    assert retry is .Retry
+    assert (try phone_next(retry, .Idle)) is .Err(.Timeout)
+    assert (try phone_next(retry, .Interrupted)) is .Err(.Transfer)
+}
+
+test "inbox a verified transfer resets the interruption limit" {
+    let .Some(retry) = phone_next(FIRST_SCAN, .Interrupted)? else { assert false; return }
+    let .Some(sent) = phone_next(retry, .Sent)? else { assert false; return }
+    let .Some(another) = phone_next(sent, .Interrupted)? else { assert false; return }
+    assert another is .Retry
+    assert (try phone_next(another, .Interrupted)) is .Err(.Transfer)
+    assert (try phone_next(another, .Idle)) is .Err(.Timeout)
+    assert phone_next(another, .Sent)? is .Some(.More)
+}

@@ -1,0 +1,60 @@
+namespace http
+
+// Exercise the service boundary entirely in memory with the HTTP package's
+// existing certificate fixtures. Production callers choose their own backend.
+test "ClientTls.Provider preserves queued bytes and owns the session through close" {
+    provide { tls.Unaudited, http.ClientTls.Provider } {
+        let server = sock_test_server(["http/1.1"], 71)?
+        defer server.close()
+        let trust = tls.TrustStore.new()
+        trust.insert_der(sock_test_root()?.view_of())?
+        let roots = ClientTlsRoots { store: .Some(std.sync.Shared.new(move trust)) }
+        defer {
+            let ClientTlsRoots { store } = move roots
+            reactor_release_shared_roots(move store)
+        }
+        let now = std.time.Timestamp { ns: 1_750_000_000_000_000_000 }
+        let handle = ClientTls.open(.Ip4 { addr: 0x7f000001 }, 443, ["http/1.1"], roots, sock_test_key(10), now)?
+        defer ClientTls.close(handle)
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        assert ClientTls.step(handle, mut rx, mut tx)? == .NeedMore
+        let hs = match server.handshake(sock_test_key(11)).step(mut tx, mut rx)? {
+            .NeedMore { hs } => move hs,
+            .Established { session, .. } => { session.abort(); assert false; return },
+        }
+        let connected = try ClientTls.step(handle, mut rx, mut tx)
+        let peer = match hs.step(mut tx, mut rx)? {
+            .Established { session, .. } => move session,
+            .NeedMore { hs } => { let _ = hs.abort(); assert false; return },
+        }
+        defer peer.abort()
+        assert connected == .Ok(ClientTlsStep.Established { alpn: .Some("http/1.1") })
+        let plain = std.bytes.Bytes.new()
+        plain.push_str("queued ")
+        rx.reserve(tls.sealed_len(5))
+        peer.seal_pair(b"re", b"ply", mut rx)?
+        assert ClientTls.open_record(handle, mut rx, mut plain, mut tx)? == .Data
+        assert plain.to_str()? == "queued reply"
+        plain.clear()
+        ClientTls.seal_pair(handle, b"re", b"quest", mut tx)?
+        assert peer.open(mut tx, mut plain, mut rx)? == .Data
+        assert plain.to_str()? == "request"
+        assert ClientTls.close_notify(handle, mut tx)
+        assert !ClientTls.close_notify(handle, mut tx)
+        assert (try ClientTls.step(handle, mut rx, mut tx)).is_err()
+        assert (try ClientTls.seal_pair(handle, b"", b"", mut tx)).is_err()
+    }
+}
+
+test "ClientTls.Provider requires an explicit trust store" {
+    provide { tls.Unaudited, http.ClientTls.Provider } {
+        assert !ClientTls.uses_platform_roots()
+        let roots = ClientTlsRoots { store: .None }
+        let result = try ClientTls.open(.Dns { name: "example.test" }, 443, ["http/1.1"],
+            roots, sock_test_key(12), std.time.Timestamp { ns: 0 })
+        let ClientTlsRoots { store } = move roots
+        reactor_release_shared_roots(move store)
+        if result is .Ok(handle) { ClientTls.close(handle); assert false }
+    }
+}

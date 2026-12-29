@@ -1,0 +1,87 @@
+namespace blooddrop.flow
+
+test "browser wakes in bounded batches and honors the receiver above four GiB" {
+    let start: u64 = 4294967296 - 23
+    let size: u64 = 10000000000
+    let e = Engine.new(16384, true, start, 0)
+    let n = e.chunk
+    assert e.browser_allowance(start, size, 7 * n) == n
+    assert e.browser_allowance(start, size, 7 * n + 1) == 0
+    assert e.browser_allowance(start - 1, size, 0) == 0
+    assert e.browser_allowance(start + 1048576, size, 0) == 0
+    for i in 1..=8 {
+        let at = start + i * 262144
+        e.feedback(at, at, 0)?
+    }
+    assert e.browser_allowance(e.confirmed, size, 15 * n) == n
+    assert e.browser_allowance(e.confirmed, size, 15 * n + 1) == 0
+    e.set_paused(true)
+    assert e.browser_allowance(e.confirmed, size, 0) == 0
+    let tail = Engine.new(16384, true, size - 17, 0)
+    assert tail.browser_allowance(size - 17, size, 0) == 17
+    assert tail.browser_allowance(size, size, 0) == 0
+}
+
+test "an aligned message fits the transport and a short tail remains exact above four GiB" {
+    let start: u64 = 4294967296
+    let e = Engine.new(16384, true, start, 0)
+    assert e.chunk == 16352
+    assert e.allowance(start, start + 17, 0, 16, 4096, 0) == 0
+    assert e.allowance(start, start + 17, 0, 17, 4096, 0) == 17
+    assert e.allowance(start + 17, start + 17, 0, 17, 4096, 0) == 0
+    assert Engine.new(16384, false, 0, 0).chunk == 16384
+    assert Engine.new(1024, true, 0, 0).chunk == 1024
+}
+
+test "grow on clean progress, cut back on retries, pause without consuming credit" {
+    let e = Engine.new(16384, false, 0, 0)
+    for i in 1..=8 {
+        e.feedback(i * 262144, i * 262144, 0)?
+    }
+    assert e.queued == 4 && e.credit == 1572864
+    assert e.allowance(e.confirmed, 9000000, 32768, 65536, 131072, 0) == 16384
+    assert e.allowance(e.confirmed, 9000000, 32768, 65536, 131072, 1) == 0
+    assert e.queued == 1
+    let count = e.confirmed + 262144
+    e.feedback(count, count, 1)?
+    assert e.credit == 786432 && e.clean == 0
+    assert e.allowance(count + e.credit, 9000000, 0, 65536, 131072, 1) == 0
+    e.paused = true
+    assert e.allowance(count, 9000000, 0, 65536, 131072, 1) == 0
+    e.paused = false
+    assert e.allowance(count, 9000000, 0, 65536, 131072, 1) > 0
+    assert (try e.feedback(count - 1, count, 1)) is .Err(.InvalidAck)
+    assert (try e.feedback(count + 1, count, 1)) is .Err(.InvalidAck)
+    assert e.confirmed == count
+}
+
+test "arbitrary receiver stalls do not overrun the window" (seed: u64, mut random: std.Tape) {
+    let e = Engine.new(16384, random.bool(), 0, 0)
+    let sent: u64 = 0
+    let retries: u64 = 0
+    for i in 0..256 {
+        if random.pick(50) == 0 { retries += 1 }
+        if random.pick(8) == 0 {
+            let ack = e.confirmed + random.pick(sent - e.confirmed + 1)
+            e.feedback(ack, sent, retries)?
+        }
+        let n = e.allowance(sent, 4194304, 0, 65536, 131072, retries)
+        sent += n
+        assert e.confirmed <= sent && sent <= 4194304
+        assert sent - e.confirmed <= 2097152
+        assert n <= e.chunk
+    }
+}
+
+test "stage one complete message above a fractional window without bypassing backpressure" {
+    let e = Engine.new(16384, false, 0, 0)
+    e.feedback(262143, 262143, 0)?
+    assert e.queued == 2
+    e.feedback(262144, 262144, 0)?
+    assert e.queued == 3 && e.credit == 1048576
+    assert e.allowance(262144, 1048576, 32768, 16384, 35000, 0) == 16384
+    assert e.allowance(262144, 1048576, 32768, 16383, 35000, 0) == 0
+    assert e.allowance(262144, 1048576, 32769, 16384, std.u64.MAX, 0) == 0
+    assert e.allowance(262144, 1048576, 32768, 16384, 35000, 1) == 0
+    assert e.burst() == 2
+}

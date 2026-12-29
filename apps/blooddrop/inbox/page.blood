@@ -1,0 +1,402 @@
+namespace blooddrop
+
+priv fn inbox_page() -> str {
+    inbox_document(false)
+}
+
+priv fn phone_page() -> str {
+    inbox_document(true)
+}
+
+priv fn inbox_document(phone: bool) -> str {
+    let client = INBOX_CLIENT.replace("/*PAIR_MODE*/", if phone { "true" } else { "false" })
+        .replace("/*PHONE_PAIR*/", if phone { "$PAIR_CRYPTO$PHONE_PAIR" } else { "" })
+        .replace("STUN_ENDPOINT", "stun:$STUN_HOST:$STUN_PORT")
+    let page = INBOX_PAGE.replace("<!--PLANE-->", PAPER_PLANE).replace("/*INBOX_CLIENT*/", client)
+    browser_flow(page.replace("<!--INBOX_INTRO-->", if phone { PHONE_INTRO } else { KEY_INTRO })
+        .replace("<!--RESUME_PATH-->", if phone { "Keep this tab open. If the connection drops, BloodDrop tries once to reconnect. After a stop or a second interruption, run pair again, scan the newest QR in this browser and choose the original file." } else { "Select the same unchanged file and send again." })
+        .replace("<!--KEY_HELP-->", if phone { "" } else { KEY_HELP })
+        .replace("/*LOCAL_POST*/", if phone { "" } else { LOCAL_POST })
+        .replace("/*LOCAL_PAIR*/", if phone { "" } else { LOCAL_PAIR }))
+}
+
+priv const INBOX_PAGE: str = r###"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#fff5dc">
+<title>Send to server · BloodDrop</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#fff5dc;color:#261c1a;font:17px/1.46 system-ui,sans-serif}
+main{width:min(100% - 32px,590px);margin:clamp(18px,5vh,72px) auto}
+header,footer,.row,button{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-weight:900;font-size:22px;letter-spacing:-.04em}
+header strong{display:flex;align-items:center;gap:8px}
+header svg{width:25px}
+small,footer{font-size:14px;letter-spacing:normal;font-weight:550;overflow-wrap:anywhere}
+section{padding:clamp(20px,5vw,36px);border-radius:28px;border:2px solid;background:#fffcf3;box-shadow:0 5px #261c1a;margin:25px 0}
+h1{font-size:clamp(33px,6vw,51px);letter-spacing:-.058em;line-height:1.04;margin:0 0 13px}
+figure{width:100px;flex:none;margin:0;transform:rotate(-5deg)}
+p{margin:0 0 21px;color:#66524b}
+label{display:block;font-weight:750;margin-top:14px}
+input,button{font:inherit;color:inherit;border:2px solid #372923;border-radius:13px;width:100%;padding:12px;background:white;margin-top:6px;min-height:50px}
+input[type=file]{padding:6px}
+input[type=checkbox]{width:20px;min-height:20px;margin:0;accent-color:#c3281c}
+.remember{display:flex;align-items:center;gap:9px;font-size:15px;font-weight:550}
+#stored{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#forget{width:auto;margin:0;font-size:15px;min-height:44px;padding:8px 12px}
+input::file-selector-button{font:inherit;border:none;border-radius:8px;background:#ffd060;color:#261c1a;padding:7px 12px;font-weight:700;cursor:pointer}
+button{justify-content:center;font-weight:800;cursor:pointer}
+button:hover{filter:brightness(.95)}
+button:disabled{opacity:.6;cursor:wait}
+#send{margin-top:22px;background:#c3281c;color:white;border-color:#862012}
+:focus-visible{outline:3px solid #1375a2;outline-offset:4px}
+summary{cursor:pointer;font-weight:700}
+details{margin-top:18px;font-size:15px}
+details p{margin:8px 0 0}
+progress{width:100%;accent-color:#ba2518;height:16px}
+#status{display:block;overflow-wrap:anywhere;font-weight:700;margin-top:16px}
+#status:empty{margin:0}
+#digest{display:block;margin-top:6px;font-family:monospace}
+footer{flex-wrap:wrap}
+@media(max-width:450px){figure{width:67px}header{flex-wrap:wrap}section{margin:16px 0 24px}}
+</style></head>
+<body><main>
+<header><strong><svg viewBox="0 0 30 36" aria-hidden="true"><path fill="#e73820" d="M15 0Q30 16 30 22A15 14 0 1 1 0 22Q0 16 15 0Z"/><path d="M15 11V27M9 21L15 27L21 21" fill="none" stroke="white" stroke-width="2.5"/></svg>BloodDrop</strong><small>Private inbox</small></header>
+<section>
+<div class="row"><h1>Send to<br>your server.</h1><figure aria-hidden="true"><!--PLANE--></figure></div>
+<!--INBOX_INTRO-->
+<div id="stored" hidden><b>Saved device key</b><button id="forget">Forget key</button></div>
+<label id="fileLabel" for="pick">File to deliver</label>
+<input id="pick" type="file">
+<button id="send">Send to server</button>
+<output id="status" role="status" aria-live="polite"></output>
+<progress id="bar" value="0" max="1" aria-label="Progress" hidden></progress>
+<small id="digest" hidden></small>
+<button id="stop" hidden>Stop &amp; keep progress</button>
+<details><summary>How do I resume?</summary><p><!--RESUME_PATH--> Both devices check the saved bytes before resuming. A different file needs a different name. The server never overwrites a completed file.</p></details>
+<!--KEY_HELP-->
+</section><footer>Direct WebRTC<span>Encrypted · No relay</span></footer>
+</main><script>
+'use strict';
+/*HASH_PROVIDER*/
+/*BROWSER_ENGINE*/
+/*FILE_SCAN*/
+/*INBOX_CLIENT*/
+</script></body></html>"###
+
+priv const INBOX_CLIENT: str = r###"
+const el=id=>document.getElementById(id),utf=new TextEncoder();
+const keyPattern=/^[0-9a-f]{64}$/;
+const phoneMode=/*PAIR_MODE*/;
+const supported=window.isSecureContext&&window.top===window.self&&window.RTCPeerConnection&&window.crypto?.subtle;
+const /*HEX*/;
+const sha=async text=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',utf.encode(text))));
+let working=false,remembered,batch,forgetting=false,scanMs=0,scanReads=0;
+if(!phoneMode)el('host').textContent=location.host;
+const note=text=>el('status').textContent=text;
+/*PHONE_PAIR*/
+function progress(label,n,total){
+ el('bar').hidden=false;
+ el('bar').value=total?n/total:0;
+ note(label+' · '+Math.floor(el('bar').value*100)+'%');
+}
+// Keep a delayed save from recreating a key after Forget has completed.
+let storage=Promise.resolve();
+function credential(action,value,slot='signer'){
+ const result=storage.then(()=>accessKey(action,value,slot));
+ storage=result.then(()=>{},()=>{});
+ return result;
+}
+function accessKey(action,value,slot){
+ // A remembered nonextractable Web Crypto key is scoped to the inbox origin.
+ // No device secret in localStorage, URLs or server-side access logs.
+ return new Promise((resolve,reject)=>{
+  const open=indexedDB.open('blooddrop.inbox',1);
+  open.onupgradeneeded=()=>open.result.createObjectStore('device');
+  let stopped=false;
+  const failed=()=>{stopped=true;reject(Error('Browser storage unavailable.'))};
+  open.onerror=open.onblocked=failed;
+  open.onsuccess=()=>{
+   const db=open.result;
+   if(stopped){db.close();return}
+   try{
+    const tx=db.transaction('device',action==='get'?'readonly':'readwrite');
+    const table=tx.objectStore('device');
+    const request=action==='get'?table.get(slot):action==='save'?table.put(value,slot):table.delete(slot);
+    tx.oncomplete=()=>{db.close();resolve(request.result)};
+    tx.onabort=()=>{db.close();failed()};
+   }catch{db.close();failed()}
+  };
+ });
+}
+function showKey(saved){
+ remembered=saved;
+ if(!phoneMode)el('credentials').hidden=!!saved;
+ el('stored').hidden=!saved;
+}
+async function importSigner(raw){
+ const key=await crypto.subtle.importKey('raw',utf.encode(raw),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+ return {device:await sha(raw),key};
+}
+async function signer(){
+ if(phoneMode)return phoneSigner();
+ if(remembered)return remembered;
+ const raw=el('key').value.trim();
+ if(!keyPattern.test(raw))throw Error('Paste the 64-character private key from this server.');
+ return importSigner(raw);
+}
+/*LOCAL_POST*/
+async function pair(pc,auth,signal,room){
+ signal.throwIfAborted();
+ const desc=await pc.createOffer();
+ await pc.setLocalDescription(desc);
+ if(pc.iceGatheringState!=='complete')await new Promise(resolve=>{
+  const timer=setTimeout(done,3000);
+  function done(){clearTimeout(timer);pc.onicegatheringstatechange=null;resolve()}
+  pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete')done()};
+ });
+ signal.throwIfAborted();
+ if(phoneMode)return phonePair(pc,auth,signal,room);
+ /*LOCAL_PAIR*/
+
+}
+async function signOffer(auth,challenge,offer){
+ const mac=await crypto.subtle.sign('HMAC',auth.key,utf.encode('blooddrop/inbox/offer/v1\n'+challenge+'\n'+offer));
+ return {device:auth.device,challenge,proof:hex(new Uint8Array(mac)),offer};
+}
+async function applyAnswer(pc,auth,{challenge,proof},reply,signal){
+ if(typeof reply.proof!=='string'||!keyPattern.test(reply.proof)||typeof reply.answer!=='string'||reply.answer.length>65536)
+  throw Error('Invalid response from the server.');
+ const signature=Uint8Array.from(reply.proof.match(/../g),b=>parseInt(b,16));
+ const signed=utf.encode('blooddrop/inbox/answer/v1\n'+challenge+'\n'+proof+'\n'+reply.answer);
+ if(!await crypto.subtle.verify('HMAC',auth.key,signature,signed))throw Error('Server verification failed. No file was sent.');
+ if(phoneMode&&udpOnly(reply.answer)!==reply.answer)throw Error('This inbox requires a direct connection.');
+ signal.throwIfAborted();
+ await pc.setRemoteDescription({type:'answer',sdp:reply.answer});
+}
+async function deliver(selected,auth,queue,recovery=null){
+ queue.throwIfAborted();
+ const scope=new AbortController(),signal=scope.signal;
+ let wake,finished=false,phase='scan',timer,resolveTransfer,rejectTransfer,paired;
+ const completed=new Promise((resolve,reject)=>{resolveTransfer=resolve;rejectTransfer=reject});
+ const pc=new RTCPeerConnection(phoneMode?phoneIce():{iceServers:[],iceCandidatePoolSize:0});
+ const channel=pc.createDataChannel('drop',{ordered:true,protocol:'blooddrop.inbox.v1'});
+ const inactive=()=>signal.aborted||finished;
+ let sent=0,confirmed=0,payloadReads=0,peakBuffered=0,peakPending=0,offset=0,flow,root;
+ const localPause=false,remotePause=false;
+ const waitSender=()=>new Promise(resolve=>{
+  const timer=setTimeout(done,250);
+  function done(){clearTimeout(timer);wake=null;resolve()}
+  wake=done;
+ });
+ const lost=(reason,transport=false)=>{
+  if(inactive())return;
+  const retry=transport&&phoneMode&&paired&&!recovery&&phase!=='receipt'&&pc.sctp?.transport?.state!=='failed';
+  if(phase==='receipt'&&transport)reason='Delivery unconfirmed. Check the server for a verified copy before sending again.';
+  if(phoneMode&&pc.remoteDescription){
+   const ice=pc.iceConnectionState,dtls=pc.sctp?.transport?.state||'unknown';
+   reason+=' ICE '+ice+' · DTLS '+dtls+' · channel '+channel.readyState+'.';
+  }
+  const error=Error(reason);
+  if(retry)error.reconnect={auth:paired,root,range:phase==='sending'?{confirmed,sent}:null};
+  finished=true;scope.abort();wake?.();rejectTransfer(error);
+ };
+ const watch=(ms=60000)=>{clearTimeout(timer);timer=setTimeout(()=>lost('Timed out. Check the server and direct network path, then resend to resume.',true),ms)};
+ const disconnected=()=>lost(phoneMode?(phase==='connecting'?'Could not open a direct connection. Run pair again and try the same Wi-Fi. Relaying is off.':'Connection lost. Run pair again, scan the new QR and choose the same file to resume.'):'Disconnected. Check the file name, disk space and device access. Resend the same file to resume.',true);
+ channel.onclose=channel.onerror=disconnected;
+ channel.bufferedAmountLowThreshold=4*16352;
+ channel.onbufferedamountlow=()=>wake?.();
+ pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed')disconnected()};
+ const cancel=()=>{
+  if(channel.readyState==='open')try{channel.send('cancel')}catch{}
+  lost(queue.reason.message);
+ };
+ queue.addEventListener('abort',cancel,{once:true});
+ async function checksum(file,prefix){
+  const h=bloodDropHash();
+  let shown=-Infinity,notify=performance.now();
+  if(!await scanFile(file,h,0,()=>!inactive(),(at,now)=>{
+    if(now-shown>=150||at===file.size){
+     progress(prefix?'Checking saved bytes':'Checking file',at,file.size);
+     watch();shown=now;
+    }
+    if((prefix||phoneMode)&&now-notify>1000){channel.send('checking '+at);notify=now}
+    return true;
+  }))throw Error('Stopped.');
+  return hex(h.digest());
+ }
+ async function upload(reply){
+  phase='checking';
+  if(reply!=='accept'){
+   const r=/^resume ([1-9][0-9]{0,15}) ([a-f0-9]{64}) ([a-f0-9]{64})$/.exec(reply);
+   if(!r||r[2]!==root)throw Error('Invalid resume response.');
+   offset=Number(r[1]);
+   if(!Number.isSafeInteger(offset)||offset>selected.size)throw Error('Invalid saved length.');
+   const prefix=offset===selected.size?root:await checksum(selected.slice(0,offset),true);
+   if(prefix!==r[3])throw Error('The server’s partial copy differs. Ask the owner to review it or use a new name.');
+  }
+  if(recovery?.range&&(offset<recovery.range.confirmed||offset>recovery.range.sent))
+   throw Error('Saved progress changed unexpectedly. Check the server before sending again.');
+  if(inactive())return;
+  sent=confirmed=offset;flow.reset(offset);
+  phase='sending';watch();channel.send('begin '+offset+' '+root);
+  progress(offset?'Resuming':'Sending',offset,selected.size);
+  /*SEND_WINDOW*/
+  if(inactive())return;
+  phase='receipt';watch();channel.send('end');note('Waiting for the server to verify and save…');
+ }
+ channel.onmessage=({data})=>{
+  if(inactive())return;
+  if(typeof data==='string'&&data.length<=256){
+   if(data==='cancel'){lost('Server declined the file. Check for a name conflict, access or storage limit.');return}
+   if(phase==='offer'){
+    if(/^checking [0-9]{1,16}$/.test(data)){watch();note('Server is checking existing data…');return}
+    upload(data).catch(e=>lost(e.message||'Could not send the file.'));return;
+   }
+   if((phase==='sending'||phase==='receipt')&&/^ack [0-9]{1,16}$/.test(data)){
+    const n=Number(data.slice(4));
+    if(Number.isSafeInteger(n)&&n>confirmed&&n<=sent&&flow.ack(n,sent)){
+     confirmed=n;watch();wake?.();
+     if(phase==='sending')progress('Sending',n,selected.size);
+     return;
+    }
+   }
+   if(phase==='receipt'&&data==='verified '+root){
+    if(phoneMode)phoneReady=true;
+    finished=true;el('bar').value=1;
+    el('digest').textContent='SHA-256 '+root;el('digest').hidden=false;
+    resolveTransfer(offset===selected.size&&offset?'Already saved. Identical copy verified.':
+      'Saved and verified.'+(offset?' Resumed from byte '+offset.toLocaleString()+'.':''));
+    return;
+   }
+  }
+  lost('Unexpected response. Delivery was not confirmed.');
+ };
+ async function offerFile(){
+   if(inactive()||phase!=='connected'||channel.readyState!=='open')return;
+   phase='scan';
+   if(phoneMode)root=recovery?.root||await checksum(selected,false);
+   if(inactive())return;
+   phase='offer';note('Checking the inbox…');watch();
+   channel.send(JSON.stringify({name:selected.name,size:selected.size,digest:root}));
+ }
+ const opened=()=>offerFile().catch(()=>lost('Cannot read the selected file. Scan a fresh code and try again.'));
+ channel.onopen=opened;
+ async function begin(){
+   watch(recovery?75000:60000);flow=await engine();
+   if(!phoneMode)root=await checksum(selected,false);
+   if(inactive())return;
+   const room=phoneMode?await phoneRoom(signal,!!recovery):null;
+   if(inactive())return;
+   phase='connecting';note('Connecting directly…');watch();
+   paired=await pair(pc,auth,signal,room);
+   if(inactive())return;
+   phase='connected';watch();opened();
+   if(!phoneMode&&!remembered&&el('remember').checked){
+     try{await credential('save',auth);if(!queue.aborted)showKey(auth)}
+     catch{if(!queue.aborted){el('remember').checked=false;el('hint').textContent='Browser storage unavailable. This key will not be remembered.'}}
+   }
+ }
+ begin().catch(e=>lost(e.message||'Connection failed.'));
+ try{return await completed}
+ finally{clearTimeout(timer);queue.removeEventListener('abort',cancel);scope.abort();wake?.();channel.close();pc.close()}
+}
+function busy(on){
+ working=on;
+ for(const id of ['send','pick','forget'])el(id).disabled=on;
+ if(phoneMode&&!phoneReady)el('send').disabled=true;
+ if(!phoneMode)el('key').disabled=el('remember').disabled=on;
+ el('stop').hidden=!on;
+}
+el('send').onclick=async()=>{
+ const files=Array.from(el('pick').files);
+ if(!files.length||working||forgetting){if(!files.length)note('Choose a file first.');return}
+ if(files.some(file=>!Number.isSafeInteger(file.size)||file.name.startsWith('.')||/[\\/]/.test(file.name))){
+  note('Choose regular files with portable names.');return
+ }
+ el('bar').hidden=el('digest').hidden=true;
+ batch=new AbortController();
+ const queue=batch.signal;
+ busy(true);
+ let done=0;
+ try{
+  let message='';
+  for(const file of files){
+   queue.throwIfAborted();
+   const auth=await signer();
+   queue.throwIfAborted();
+   el('digest').hidden=true;
+   try{message=await deliver(file,auth,queue)}
+   catch(error){
+    queue.throwIfAborted();
+    if(!phoneMode||!error.reconnect)throw error;
+    note('Connection dropped. Reconnecting once… Keep this tab open.');
+    message=await deliver(file,error.reconnect.auth,queue,error.reconnect);
+   }
+   done++;
+  }
+  if(done>1)message=done+' files saved and verified.';
+  if(!phoneMode)el('key').value='';
+  note(message);el('pick').value='';
+ }catch(e){note((done?done+' saved. ':'')+(queue.reason?.message||e.message||'Could not send. Check the file and connection.'))}
+ finally{batch=null;busy(false)}
+};
+function stopBatch(){
+ if(!batch||batch.signal.aborted)return;
+ const message=phoneMode?'Stopped. Run pair again, scan the fresh QR and select the same file to resume.':'Stopped. Send the same file again to resume any saved bytes.';
+ batch.abort(Error(message));
+ note(message);
+}
+el('stop').onclick=stopBatch;
+el('forget').onclick=async()=>{
+ if(working||forgetting||!remembered)return;
+ forgetting=true;el('forget').disabled=el('send').disabled=true;
+ try{
+  if(phoneMode)return await forgetPhone();
+  await credential('delete');showKey(null);el('key').value='';note('Forgot this device key here. Only the server owner can revoke it.');
+ }catch{note('Could not update browser storage.')}
+ finally{forgetting=false;el('forget').disabled=false;el('send').disabled=phoneMode&&!phoneReady}
+};
+window.addEventListener('pagehide',()=>{stopBatch();if(!phoneMode)el('key').value=''});
+if(!supported){
+ el('send').disabled=true;if(!phoneMode)el('key').disabled=true;
+ note('Use this server’s trusted HTTPS address or local loopback in a current browser.');
+}else if(phoneMode){
+ initPhone().catch(()=>note('Could not access this browser’s saved device. Try the browser you first used.'));
+}else{
+ credential('get').then(saved=>{if(!working&&saved?.key&&keyPattern.test(saved.device)&&!el('key').value)showKey(saved)}).catch(()=>{});
+}
+"###
+
+priv const KEY_INTRO: str = r###"<p id="intro">Send one file directly to <b id="host"></b>. Keep this tab open until the server verifies your copy.</p>
+<div id="credentials"><label for="key">Device key</label>
+<input type="password" id="key" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="Paste your private device key">
+<small id="hint">Use a key from this server only.</small>
+<label class="remember"><input type="checkbox" id="remember">Remember on this private device</label></div>"###
+
+priv const KEY_HELP: str = r###"<details id="keyHelp"><summary>Where do I get a key?</summary><p>Ask the server owner to run <code>blooddrop-inbox trust</code> with a new device label. Confirm the site address with the owner before entering your key. Anyone with the key can send to this inbox.</p></details>"###
+
+priv const LOCAL_POST: str = r###"async function post(op,body,signal){
+ const res=await fetch('/api/inbox/'+op,{method:'POST',headers:{'Content-Type':'application/json'},
+  credentials:'same-origin',redirect:'error',cache:'no-store',body:JSON.stringify(body),signal});
+ if(res.status===403)throw Error('Device not trusted. Check the server address and key or ask the owner for a new key.');
+ if(!res.ok)throw Error('The inbox is busy or the invitation expired. Try again.');
+ return res;
+}"###
+
+priv const LOCAL_PAIR: str = r###" const offer=pc.localDescription.sdp;
+ const challenge=await (await post('challenge',{},signal)).text();
+ if(!keyPattern.test(challenge))throw Error('Invalid server challenge.');
+ const signedOffer=await signOffer(auth,challenge,offer);
+ let response=await post('offer',signedOffer,signal);
+ for(let i=0;response.status===202&&i<10;i++){
+  await new Promise(done=>setTimeout(done,60));
+  response=await post('offer',signedOffer,signal);
+ }
+ if(response.status!==200)throw Error('The server could not verify this device in time.');
+ const reply=await response.json();
+ await applyAnswer(pc,auth,signedOffer,reply,signal);"###

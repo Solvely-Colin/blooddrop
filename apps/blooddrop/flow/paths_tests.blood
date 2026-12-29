@@ -1,0 +1,30 @@
+namespace blooddrop.flow
+
+test "queue paths preserve relative folders and reject non-portable archive entries" {
+    for valid in ["Travel 2026/été/école.jpg", "logs/.config", "note", "a/b/c", "com10.doc"] {
+        assert valid_path(valid)
+    }
+    for bad in ["", ".", "..", "/root", "x/..", "x/./a", "x//z", "a/", "C:/test",
+        "a\\..\\b", "x/COM1.txt", "prn", "Lpt².bin", "folder/NUL .png", "a\nentry", "a. ", "name.",
+        "ok/a:b", "a*b", "quote\"", "folder/\u{202e}abc", "x/\u{2066}doc", "CONOUT$"] {
+        assert !valid_path(bad)
+    }
+    assert !valid_path(std.text.repeat("a", 256))
+    let deep = std.text.repeat("a/", 64)
+    assert !valid_path("${deep}file")
+}
+
+test "queue paths prevent alias and file directory collisions in either order" {
+    let paths = Paths.new()
+    assert paths.add("summer/cover.png")
+    assert !paths.add("summer/COVER.PNG")
+    assert paths.add("winter/cover.png")
+    assert !paths.add("Summer")
+    assert !paths.add("winter/cover.png/part")
+    assert paths.add("one")
+    assert !paths.add("one/two")
+    assert !paths.add("ONE")
+    assert paths.add("one-two")
+    assert paths.add("École")
+    assert !paths.add("école")
+}

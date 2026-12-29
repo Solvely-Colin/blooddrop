@@ -1,0 +1,37 @@
+namespace blooddrop
+
+// One Web Crypto implementation for ordinary invites and the inbox.
+// Inbox enrollment uses a distinct HKDF label, never a description key.
+priv const PAIR_CRYPTO: str = r###"
+async function makeKeys(){
+ const key=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},false,['deriveBits']);
+ return {privateKey:key.privateKey,publicKey:hex(new Uint8Array(await crypto.subtle.exportKey('raw',key.publicKey)))};
+}
+async function derive(local,remote,r){
+ if(!/^04[0-9a-f]{128}$/.test(remote))throw Error();
+ const pub=await crypto.subtle.importKey('raw',Uint8Array.from(remote.match(/../g),x=>parseInt(x,16)),{name:'ECDH',namedCurve:'P-256'},false,[]);
+ const secret=await crypto.subtle.deriveBits({name:'ECDH',public:pub},local.privateKey,256);
+ const base=await crypto.subtle.importKey('raw',secret,'HKDF',false,['deriveKey','deriveBits']);
+ new Uint8Array(secret).fill(0);
+ const context=[local.publicKey,remote].sort().join('/');
+ const salt=r.binding??utf.encode(r.id);
+ return async role=>{
+  const kdf={name:'HKDF',hash:'SHA-256',salt,info:utf.encode('blooddrop/v1/'+context+'/'+role)};
+  if(role==='device')return new Uint8Array(await crypto.subtle.deriveBits(kdf,base,256));
+  return crypto.subtle.deriveKey(kdf,base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+ };
+}
+async function encryptText(key,text){
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,utf.encode(text));
+ const envelope=btoa(String.fromCharCode(...iv,...new Uint8Array(cipher))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+ if(envelope.length>15000)throw Error();
+ return envelope;
+}
+async function decryptText(key,value){
+ if(!/^[a-zA-Z0-9_-]{40,15000}$/.test(value))throw Error();
+ const data=Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
+ const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12)},key,data.slice(12));
+ return new TextDecoder('utf-8',{fatal:true}).decode(plain);
+}
+"###

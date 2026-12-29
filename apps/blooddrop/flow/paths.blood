@@ -1,0 +1,78 @@
+namespace blooddrop.flow
+
+/// Limits apply to the file list, independent of the payload byte budget.
+pub const MAX_FILES: u64 = 4096
+pub const MAX_MANIFEST: u64 = 1048576
+pub const MAX_PATH: u64 = 1024
+pub const MAX_DEPTH: u64 = 64
+
+priv fn device_name(component: str) -> bool {
+    let base = if (try component.split_once(".")) is .Ok(parts) { parts.before.trim() } else { component.trim() }
+    let name = std.text.ascii_lower_str(base)
+    if name == "con" || name == "prn" || name == "aux" || name == "nul" ||
+        name == "conin$" || name == "conout$" { return true }
+    if !name.starts_with("com") && !name.starts_with("lpt") { return false }
+    let suffix = name[3..name.len()]
+    suffix == "¹" || suffix == "²" || suffix == "³" ||
+        (suffix.len() == 1 && suffix.byte(0) >= 48 && suffix.byte(0) <= 57)
+}
+
+/// Only relative, portable names can become archive entries. Reject an
+/// unsafe component rather than silently changing the recipient's tree.
+pub fn valid_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH { return false }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..=path.len() {
+        if i == path.len() || path.byte(i) == 47 {
+            depth += 1
+            if i == start || depth > MAX_DEPTH || i - start > 255 { return false }
+            let part = path[start..i]
+            if part.ends_with(".") || part.ends_with(" ") || device_name(part) { return false }
+            start = i + 1
+        } else {
+            let c = path.byte(i)
+            if c < 32 || c == 127 || c == 34 || c == 42 || c == 58 || c == 60 ||
+                c == 62 || c == 63 || c == 92 || c == 124 { return false }
+            if c == 226 && i + 2 < path.len() {
+                let b = path.byte(i + 1)
+                let d = path.byte(i + 2)
+                if (b == 128 && d >= 170 && d <= 174) || (b == 129 && d >= 166 && d <= 169) { return false }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum Kind { File, Directory }
+
+/// Index both files and directory prefixes. A path cannot be a file
+/// and a directory, regardless of which one appeared first.
+pub struct Paths {
+    priv entries: std.Map<str, Kind>
+    priv count: u64 = 0
+    priv bytes: u64 = 0
+}
+
+pub fn Paths.new() -> Paths { Paths { entries: std.Map.new<str, Kind>() } }
+
+pub fn Paths.add(mut paths: Paths, path: str) -> bool {
+    if !valid_path(path) || paths.count >= MAX_FILES || path.len() > MAX_MANIFEST - paths.bytes { return false }
+    let folded = std.text.lower(path)
+    if paths.entries.contains_str(folded) { return false }
+    for i in 0..folded.len() {
+        if folded.byte(i) == 47 {
+            let prefix = folded[0..i]
+            if paths.entries.get_view_str(prefix) is .Some(kind) {
+                if kind is .File { return false }
+            } else {
+                paths.entries.insert(prefix.clone(), .Directory)
+            }
+        }
+    }
+    paths.entries.insert(move folded, .File)
+    paths.count += 1
+    paths.bytes += path.len()
+    true
+}

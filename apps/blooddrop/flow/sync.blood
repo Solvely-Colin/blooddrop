@@ -1,0 +1,47 @@
+namespace blooddrop.flow
+
+/// Additional bytes per approved session, alongside MAX_FILES automatic
+/// saves. Count each revision in full and charge an entry even for an empty
+/// file. Reconnecting keeps both totals.
+pub const MAX_SYNC_BYTES: u64 = 20 * 1024 * 1024 * 1024
+
+/// Size of each completed write reported while saving a verified file.
+pub const SYNC_BLOCK: u32 = 1024 * 1024
+
+/// Receipt timeout in milliseconds, or zero for invalid progress.
+/// Only the final close may wait longer. It cannot repeat, including
+/// on an empty file. A notice never grants the verification receipt.
+pub fn sync_save_wait(previous: Option<u64>, written: u64, total: u64) -> u32 {
+    if written > total { return 0 }
+    if previous is .Some(last) && written <= last { return 0 }
+    if written == total { return 600000 }
+    if written == 0 || written % SYNC_BLOCK.to_u64() != 0 { return 0 }
+    60000
+}
+
+@derive(Copy, Eq)
+pub struct FileVersion {
+    pub size: u64
+    pub modified_ms: i64
+}
+
+/// Compare a source path with its last verified version. An older timestamp
+/// also signals a change. Equal metadata does not establish content equality.
+pub fn sync_changed(previous: Option<FileVersion>, current: FileVersion) -> bool {
+    if previous is .Some(old) { return old != current }
+    true
+}
+
+@derive(Copy)
+pub enum Visibility {
+    Visible
+    Hidden
+}
+
+/// Minimum delay in milliseconds after a completed scan.
+pub fn sync_interval(page: Visibility) -> u32 {
+    match page {
+        .Visible => 5000,
+        .Hidden => 15000,
+    }
+}

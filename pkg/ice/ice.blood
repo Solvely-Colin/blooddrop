@@ -1,0 +1,268 @@
+namespace ice
+
+@derive(Copy, Eq)
+pub enum Error {
+    Credentials
+    Candidate
+    Limit
+    Unrelated
+    InvalidCheck
+    Expired
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Host
+    PeerReflexive
+    ServerReflexive
+    Relay
+}
+
+@derive(Copy, Eq)
+pub struct Candidate {
+    pub address: std.sys.SocketAddr
+    pub kind: Kind
+    pub priority: u32
+}
+
+/// One UDP component. Prefer a host path, then reflexive addresses, then a relay.
+pub fn Candidate.new(address: std.sys.SocketAddr, kind: Kind, preference: u16) -> Candidate {
+    let weight: u32 = match kind {
+        .Host => 126,
+        .PeerReflexive => 110,
+        .ServerReflexive => 100,
+        .Relay => 0,
+    }
+    Candidate { address: address, kind: kind, priority: (weight << 24) | (preference.to_u32() << 8) | 255 }
+}
+
+@derive(Eq)
+pub struct Route {
+    pub local: Candidate
+    pub remote: Candidate
+}
+
+pub fn Route.direct(r: Route) -> bool {
+    r.local.kind != .Relay && r.remote.kind != .Relay
+}
+
+priv fn rank(r: Route, controlling: bool) -> u64 {
+    let local = r.local.priority.to_u64()
+    let remote = r.remote.priority.to_u64()
+    let tie: u64 = if (controlling && local > remote) || (!controlling && remote > local) { 1 } else { 0 }
+    (std.num.min(local, remote) << 32) + 2 * std.num.max(local, remote) + tie
+}
+
+@derive(Copy, Eq)
+priv enum Check {
+    Ordinary
+    Nominate
+    Consent
+}
+
+// Retransmission intervals followed by the wait after the final request.
+priv const CHECK_WAITS: [u64; 7] = [500, 1000, 2000, 4000, 8000, 16000, 8000]
+
+@derive(Copy)
+priv struct Pending {
+    priv id: stun.Id
+    priv expires: u64
+}
+
+priv struct Pair {
+    priv route: Route
+    priv valid: bool = false
+    priv nominated: bool = false
+    priv triggered: bool = false
+    priv failed: bool = false
+    priv transaction: Option<stun.Id> = .None
+    priv trigger: Option<stun.Id> = .None
+    priv pending: Vec<Pending> = []
+    priv check: Check = .Ordinary
+    priv attempts: u64 = 0
+    priv due: u64 = 0
+    priv confirmed: u64 = 0
+}
+
+pub struct Credentials {
+    pub fragment: str
+    pub password: str
+}
+
+pub struct Agent {
+    priv local: Credentials
+    priv remote: Credentials
+    priv outbound: str
+    priv inbound: str
+    priv controlling: bool
+    priv tie: u64
+    priv pairs: Vec<Pair>
+    priv nominating: Option<u64> = .None
+    priv selected: Option<u64>
+    priv pace: u64
+    priv relay_after: u64 = 0
+    priv consent: u64
+    priv writer: stun.Writer
+    priv scratch: Vec<u8>
+}
+
+/// Validate both signaled fields before they enter a check or an SDP line.
+pub fn Credentials.valid(c: Credentials) -> bool {
+    c.fragment.len() >= 4 && c.fragment.len() <= 256 &&
+        c.password.len() >= 22 && c.password.len() <= 256 &&
+        ice_chars(c.fragment) && ice_chars(c.password)
+}
+
+priv fn ice_chars(value: str) -> bool {
+    for i in 0..value.len() {
+        let ch = value.byte(i)
+        if !(ch >= 65 && ch <= 90) && !(ch >= 97 && ch <= 122) &&
+            !(ch >= 48 && ch <= 57) && ch != 43 && ch != 47 { return false }
+    }
+    true
+}
+
+/// Signal fresh credentials out of band. The caller supplies a random 64-bit role tiebreaker.
+pub fn Agent.new(move local: Credentials, move remote: Credentials, controlling: bool, tie: u64) -> Agent fails { Error } {
+    if !local.valid() || !remote.valid() { fail .Credentials }
+    let outbound = "${remote.fragment}:${local.fragment}"
+    let inbound = "${local.fragment}:${remote.fragment}"
+    Agent {
+        local: local, remote: remote, outbound: outbound, inbound: inbound, controlling: controlling,
+        tie: tie, pairs: [], selected: .None, pace: 0, consent: 0,
+        writer: stun.Writer.new(), scratch: Vec.with_capacity<u8>(512),
+    }
+}
+
+priv fn locate(a: Agent, local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..a.pairs.len() {
+        if a.pairs[i].route.local.address == local && a.pairs[i].route.remote.address == remote { return .Some(i) }
+    }
+    .None
+}
+
+/// Add a compatible candidate pair as soon as signaling provides it.
+pub fn Agent.add(mut a: Agent, local: Candidate, remote: Candidate) fails { Error } {
+    if local.address.family() != remote.address.family() || local.address.port() == 0 ||
+        remote.address.port() == 0 || local.priority == 0 || remote.priority == 0 ||
+        local.priority > 0x7fffffff || remote.priority > 0x7fffffff { fail .Candidate }
+    let route = Route { local: local, remote: remote }
+    if locate(a, local.address, remote.address) is .Some(i) {
+        if rank(route, a.controlling) > rank(a.pairs[i].route, a.controlling) { a.pairs[i].route = route }
+        return
+    }
+    if a.pairs.len() >= 100 { fail .Limit }
+    a.pairs.push(Pair { route: route })
+}
+
+priv fn after(now: u64, delta: u64) -> u64 { now + std.num.min(delta, std.u64.MAX - now) }
+
+pub fn Agent.selected(a: Agent, now: u64) -> Option<view Route> from { a } {
+    let .Some(i) = a.selected else { return .None }
+    if a.pairs[i].failed || now >= after(a.pairs[i].confirmed, 30000) { return .None }
+    .Some(a.pairs[i].route)
+}
+
+pub fn Agent.controlling(a: Agent) -> bool { a.controlling }
+
+priv fn switch_role(mut a: Agent) {
+    a.controlling = !a.controlling
+    a.nominating = .None
+    for i in 0..a.pairs.len() {
+        a.pairs[i].transaction = .None
+        a.pairs[i].pending.clear()
+        a.pairs[i].trigger = .None
+        a.pairs[i].attempts = 0
+        a.pairs[i].nominated = false
+        a.pairs[i].due = 0
+    }
+}
+
+@derive(Copy)
+pub struct Outgoing {
+    pub route: view Route
+    pub bytes: [u8]
+}
+
+priv fn choose(mut a: Agent, now: u64) -> Option<u64> {
+    if a.nominating is .Some(index) {
+        if a.pairs[index].due > now { return .None }
+        if a.pairs[index].attempts < CHECK_WAITS.len() { return .Some(index) }
+        a.pairs[index].failed = true
+        a.nominating = .None
+    }
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    let triggered = false
+    for i in 0..a.pairs.len() {
+        let p: view Pair = a.pairs[i]
+        if p.failed || p.due > now { continue }
+        if !p.route.direct() && !p.triggered && now < a.relay_after { continue }
+        if p.attempts >= CHECK_WAITS.len() {
+            a.pairs[i].failed = true
+            continue
+        }
+        if p.valid && !a.controlling { continue }
+        let priority = rank(p.route, a.controlling)
+        if best is .None || (p.triggered && !triggered) || (p.triggered == triggered && priority > score) {
+            best = .Some(i)
+            triggered = p.triggered
+            score = priority
+        }
+    }
+    best
+}
+
+pub fn Agent.deadline(a: Agent) -> Option<u64> {
+    if a.selected is .Some(i) {
+        return .Some(std.num.min(a.consent, after(a.pairs[i].confirmed, 30000)))
+    }
+    if a.nominating is .Some(index) { return .Some(a.pairs[index].due) }
+    let due = std.u64.MAX
+    for p in a.pairs {
+        if !p.failed && (!p.valid || a.controlling) {
+            let start = if p.route.direct() || p.triggered { p.due } else { std.num.max(p.due, a.relay_after) }
+            due = std.num.min(due, start)
+        }
+    }
+    if due == std.u64.MAX { return .None }
+    .Some(std.num.max(a.pace, due))
+}
+
+/// Call once at the deadline with a fresh random ID. Retries keep the original ID.
+pub fn Agent.poll(mut a: Agent, now: u64, id: stun.Id) -> Option<Outgoing> from { a } fails { Error, stun.Error } {
+    let index = if a.selected is .Some(i) {
+        if a.selected(now) is .None { fail Error.Expired }
+        if now < a.consent { return .None }
+        a.pairs[i].check = .Consent
+        a.pairs[i].transaction = .Some(id)
+        a.consent = after(now, 4000 + id.low.to_u64() % 2001)
+        i
+    } else {
+        if now < a.pace { return .None }
+        let .Some(i) = choose(mut a, now) else { return .None }
+        if a.pairs[i].transaction is .None {
+            if a.pairs[i].valid { a.nominating = .Some(i) }
+            a.pairs[i].check = if a.pairs[i].valid { .Nominate } else { .Ordinary }
+            a.pairs[i].transaction = .Some(id)
+        }
+        // Give a direct check two pacing intervals before probing a relay.
+        if a.relay_after == 0 && a.pairs[i].route.direct() { a.relay_after = after(now, 100) }
+        a.pairs[i].triggered = false
+        let wait = CHECK_WAITS[a.pairs[i].attempts]
+        a.pairs[i].due = after(now, wait)
+        a.pairs[i].attempts += 1
+        a.pace = after(now, 50)
+        i
+    }
+    let pair: view Pair = a.pairs[index]
+    a.writer.start(1, pair.transaction ?? id)?
+    a.writer.add(6, a.outbound)?
+    if pair.check != .Consent {
+        a.writer.number(0x24, (110 << 24) | (pair.route.local.priority & 0xffffff))?
+        a.writer.tie_breaker(a.controlling, a.tie)?
+        if pair.check == .Nominate { a.writer.add(0x25, b"")? }
+    }
+    let bytes = a.writer.finish(a.remote.password, true)?
+    .Some(Outgoing { route: pair.route, bytes: bytes })
+}

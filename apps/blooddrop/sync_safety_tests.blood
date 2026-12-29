@@ -1,0 +1,66 @@
+namespace blooddrop
+
+test "an active sync can stop before pending receiver writes drain" {
+    let stop = PAGE.find("event.data==='sync stop'")?
+    let cancel = PAGE.find("event.data==='cancel'")?
+    let enqueue = PAGE.find("serial=serial.then(()=>processMessage(data))")?
+    assert stop < enqueue
+    assert cancel < enqueue
+    assert SYNC_FILES.contains("await writer.abort()")
+}
+
+test "a failed folder save keeps only the verified download and skips the receipt" {
+    let verify = PAGE.find("if(digest(hash)!==rootHash)")?
+    assert verify < PAGE.find("await commitItem(file)")?
+    let write = QUEUE.find("await syncSave(")?
+    let fallback = QUEUE.find_from("checkSync(s);\n   offerDownload(file,false);", write)?
+    let receipt = QUEUE.find_from("const receipt='verified '+rootHash", write)?
+    assert fallback < receipt
+    assert QUEUE[fallback..receipt].contains("return;")
+    assert PAGE.contains("if(!url)discard()")
+    assert PAGE.contains("const removed=await discard(),released=await releaseQueue()")
+}
+
+test "sync checks for its own destination before offering an update" {
+    let guard = SYNC_CLIENT.find("item.path.includes(' '+s.marker+'/')")?
+    let offer = SYNC_CLIENT.find("offerQueue()")?
+    assert guard < offer
+    assert SYNC_CLIENT.contains("outside the source folder")
+    assert SYNC_FILES.contains("syncNewFolder(destination,'BloodDrop Sync',check,syncMarker())")
+}
+
+test "the sender rechecks access before pairing and each sync offer" {
+    let pair = SYNC_CLIENT.find("el('syncPair').onclick")?
+    let invite = SYNC_CLIENT.find_from("launchQueue()", pair)?
+    assert SYNC_CLIENT[pair..invite].contains("await authorizeSync(sync,'sync-review')")
+    let confirm = PAGE.find("el('confirm').onclick")?
+    let offer = PAGE.find_from("offerQueue()", confirm)?
+    assert PAGE[confirm..offer].contains("if(sync){")
+    assert PAGE[confirm..offer].contains("await authorizeSync(sync,'confirm')")
+    let changes = SYNC_CLIENT.find("await authorizeSync(s,'sync-wait')")?
+    assert changes < SYNC_CLIENT.find("offerQueue()")?
+    let gate = SYNC_CLIENT.find("async function authorizeSync(")?
+    let verify = SYNC_CLIENT.find_from("/*RECHECK_CHANGES*/", gate)?
+    assert SYNC_CLIENT[gate..verify].contains("!s.permitted()")
+    assert SYNC_CLIENT[verify..pair].contains("!s.permitted()")
+    assert SYNC_CLIENT[verify..pair].contains("return current()")
+}
+
+test "only an explicit sync check compares matching metadata to verified content" {
+    assert SYNC_MARKUP.contains("Automatic checks can miss edits")
+    assert SYNC_MARKUP.contains("id=\"syncVerify\"")
+    assert SYNC_CLIENT.contains("el('syncVerify').onclick=()=>scanChanges(sync,true)")
+    assert SYNC_CLIENT.contains("el('syncNow').onclick=()=>scanChanges(sync)")
+    assert SYNC_CLIENT.contains("setTimeout(()=>scanChanges(s),")
+    assert SYNC_CLIENT.contains("async function scanChanges(s,verify=false)")
+    let gate = SYNC_FILES.find("if(verify&&!changed)")?
+    let scan = SYNC_FILES.find("await scanFile(item.file")?
+    assert gate < scan
+    assert scan < SYNC_FILES.find("changed=digest(hash)!==old.digest")?
+    assert SYNC_FILES.contains("snapshot.set(item.path,changed?{size,modified}:old)")
+    let digest = QUEUE.find("sync.snapshot.get(item.path).digest=sourceHash")?
+    assert QUEUE.find("item.status='Verified'")? < digest
+    assert digest < QUEUE.find_from("resetItem()", digest)?
+    let ack = SYNC_CLIENT.find("value==='sync done '+s.round")?
+    assert ack < SYNC_CLIENT.find("s.previous=s.snapshot")?
+}

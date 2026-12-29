@@ -1,0 +1,53 @@
+namespace sctp
+
+/// Negotiated capabilities for a symmetric stream range.
+@derive(Copy, Eq)
+pub struct Features {
+    pub streams: u16 = 1
+    pub interleaving: bool = false
+    pub partial: bool = false
+    pub reset: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Reliability {
+    Reliable
+    MaxRetransmits(u32)
+    LifetimeMillis(u32)
+}
+
+@derive(Copy, Eq)
+pub struct Message {
+    pub stream: u16
+    pub ppid: u32
+    pub ordered: bool = true
+    pub reliability: Reliability = .Reliable
+}
+
+priv fn lane(c: Config, stream: u16) -> u64 fails { Error } {
+    if c.features.streams == 1 {
+        if stream != c.stream { fail .Unsupported }
+        return 0
+    }
+    if stream >= c.features.streams { fail .Unsupported }
+    stream.to_u64()
+}
+
+priv fn overhead(c: Config) -> u64 { if c.features.interleaving { 32 } else { 28 } }
+
+pub fn Association.features(a: Association) -> Features { a.config.features }
+
+/// Queue one message. The timer for timed delivery starts at submission.
+pub fn Association.send_message(mut a: Association, message: Message, bytes: [u8], now: u64) fails { Error } {
+    if a.state != .Established { fail .Closing }
+    tick(mut a, now)?
+    if a.reset.sending == .Some(message.stream) { fail .WouldBlock }
+    let stream = lane(a.config, message.stream)?
+    if !a.config.features.partial && !(message.reliability is .Reliable) { fail .Unsupported }
+    enqueue(mut a.tx, a.config, stream, message, bytes, now)?
+}
+
+/// Received messages identify stream, order and PPID. Retransmission policy is sender-local.
+pub fn Association.read_message(mut a: Association, mut out: Vec<u8>) -> Option<Message> fails { Error } {
+    deliver(mut a.rx, a.config, mut out)?
+}

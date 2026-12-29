@@ -1,0 +1,142 @@
+namespace blooddrop
+
+/// Per-view browser handles only. The caller owns consent, the committed
+/// snapshot and session budgets. Scanning never updates a committed version.
+priv const SYNC_FILES: str = r###"
+async function syncScan(rootHandle,previous,check,verify=false){
+ check();
+ if(rootHandle?.kind!=='directory')throw Error();
+ const files=await collectEntries([rootHandle],check);
+ check();
+ // Validate the entire tree before filtering. A new name can collide with
+ // an unchanged file or one of its parent directories.
+ if(files.length)validateQueue(newQueue(files));
+ const items=[],snapshot=new Map();
+ for(const item of files){
+  const size=item.size,modified=item.file.lastModified;
+  if(!Number.isSafeInteger(modified))throw Error();
+  const old=previous.get(item.path);
+  let changed=flow.wasm.drop_sync_changed(old?BigInt(old.size):-1n,old?BigInt(old.modified):0n,
+     BigInt(size),BigInt(modified));
+  // Only an explicit check during ongoing sync reads unchanged candidates.
+  // A changed file is always checked again by the regular transfer path.
+  if(verify&&!changed){
+   check();
+   const hash=bloodDropHash();
+   await scanFile(item.file,hash,0,()=>{check();return true},()=>true);
+   check();
+   changed=digest(hash)!==old.digest;
+  }
+  if(changed)items.push(item);
+  snapshot.set(item.path,changed?{size,modified}:old);
+ }
+ check();
+ return {items,snapshot};
+}
+
+const syncFolders=new WeakMap();
+// The first accepted file has a fresh shared token, stable across retries.
+// Derive only the random folder suffix. Neither peer needs the other's path.
+function syncMarker(){
+ const bytes=encoder.encode('blooddrop/v1/sync-folder/'+recovery.token);
+ return hex(bloodDropHash().update(bytes).digest().subarray(0,12));
+}
+const syncSaveWarning='The last save could not be confirmed. Check the destination for a complete copy or an empty file before trying again. Earlier copies are unchanged.';
+function syncFolderName(destination){return syncFolders.get(destination)?.root?.name||''}
+
+// Probe both files and directories. Only a definite miss permits creation.
+async function syncExists(parent,name,check){
+ check();
+ try{await parent.getFileHandle(name);return true}
+ catch(error){
+  if(error.name==='NotFoundError')return false;
+  if(error.name==='TypeMismatchError')return true;
+  throw error;
+ }
+}
+async function syncNewFolder(parent,label,check,suffix=hex(crypto.getRandomValues(new Uint8Array(12)))){
+ const stamp=new Date().toISOString().slice(0,19).replace('T',' ').replaceAll(':','-');
+ const name=label+' '+stamp+' '+suffix;
+ if(await syncExists(parent,name,check))throw Error();
+ check();
+ return parent.getDirectoryHandle(name,{create:true});
+}
+
+// Serialize saves per selected destination. The picker grants a parent
+// directory, never authority to overwrite its existing files.
+async function syncSave(destination,path,verifiedBlob,check,progress){
+ check();
+ let last=performance.now();
+ if(destination?.kind!=='directory'||!(verifiedBlob instanceof Blob))throw Error();
+ const entry=queueEntry(path,verifiedBlob.size,verifiedBlob);
+ validateQueue(newQueue([entry]));
+ let state=syncFolders.get(destination);
+ if(!state){
+  state={root:null,tail:Promise.resolve()};
+  syncFolders.set(destination,state);
+ }
+ const save=state.tail.then(async()=>{
+  check();
+  state.root??=await syncNewFolder(destination,'BloodDrop Sync',check,syncMarker());
+  const pieces=entry.path.split('/'),name=pieces.pop(),saved=[state.root.name];
+  let folder=state.root;
+  for(const part of pieces){
+   check();
+   try{folder=await folder.getDirectoryHandle(part,{create:true})}
+   catch(error){
+    // A file from an earlier batch can become a directory in a later one.
+    if(error.name!=='TypeMismatchError')throw error;
+    folder=await syncNewFolder(folder,'Version',check);
+    saved.push(folder.name);check();
+    folder=await folder.getDirectoryHandle(part,{create:true});
+   }
+   saved.push(part);
+  }
+  if(await syncExists(folder,name,check)){
+   folder=await syncNewFolder(folder,'Version',check);
+   saved.push(folder.name);
+   if(await syncExists(folder,name,check))throw Error();
+  }
+  check();
+  const file=await folder.getFileHandle(name,{create:true});
+  check();
+  if((await file.getFile()).size!==0)throw Error();
+  check();
+  const writer=await file.createWritable({mode:'exclusive'});
+  // Coalesce fast writes. A completed block must still reach the sender
+  // if the very next write stalls. Never send the same offset twice.
+  let pending,notice;
+  function report(){
+   notice=undefined;last=performance.now();progress(pending);
+  }
+  function advanced(n){
+   pending=n;
+   if(notice!==undefined)return;
+   const delay=15000-(performance.now()-last);
+   if(delay>0)notice=setTimeout(report,delay);
+   else report();
+  }
+  try{
+   const syncBlock=flow.wasm.drop_sync_block();
+   for(let at=0;at<verifiedBlob.size;at+=syncBlock){
+    check();
+    const end=Math.min(at+syncBlock,verifiedBlob.size);
+    await writer.write(verifiedBlob.slice(at,end));
+    if(end<verifiedBlob.size)advanced(end);
+   }
+   check();
+   // A safe-write replacement can take longer than the transfer. Report
+   // a pending close once, without adding a frame to ordinary fast saves.
+   advanced(verifiedBlob.size);
+   await writer.close();
+  }catch(error){
+   clearTimeout(notice);
+   try{await writer.abort()}catch{}
+   throw error;
+  }finally{clearTimeout(notice)}
+  return [...saved,name].join('/');
+ });
+ state.tail=save.then(()=>{},()=>{});
+ return save;
+}
+"###

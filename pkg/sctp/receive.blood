@@ -1,0 +1,176 @@
+namespace sctp
+
+priv struct Fragment {
+    priv bytes: Vec<u8>
+    priv flags: u8
+    priv stream: u16
+    priv mid: u32
+    priv fsn: u32
+    priv consumed: bool
+    priv preserved: bool = false
+    priv ppid: u32
+}
+
+priv struct Receiver {
+    priv ring: Vec<Fragment>
+    priv head: u64
+    priv contiguous: u64
+    priv complete: u64
+    priv end: u64
+    priv occupied: u64
+    priv sequence: Vec<u32>
+    priv pending: bool
+    priv duplicate: Option<u32>
+}
+
+priv fn receiver(c: Config) -> Receiver {
+    let ring = Vec.with_capacity<Fragment>(c.slots)
+    for i in 0..c.slots {
+        ring.push(Fragment { bytes: Vec.with_capacity<u8>(c.mtu - 28), flags: 0, stream: 0, mid: 0, fsn: 0, consumed: false, ppid: 0 })
+    }
+    Receiver {
+        ring: ring, head: 0, contiguous: 0, complete: 0, end: 0, occupied: 0,
+        sequence: Vec.filled<u32>(c.features.streams.to_u64(), 0), pending: false, duplicate: .None,
+    }
+}
+
+priv fn accept(mut r: Receiver, c: Config, chunk: [u8]) fails { Error } {
+    let interleaved = c.features.interleaving
+    if (chunk[0] == 64) != interleaved { fail .Unsupported }
+    let prefix = overhead(c) - 12
+    if chunk.len() <= prefix { fail .InvalidPacket }
+    if chunk.len() > c.mtu - 12 { fail .TooLarge }
+    let stream = std.bytes.load_u16_be(chunk, 8)
+    let _ = lane(c, stream)?
+    let tsn = std.bytes.load_u32_be(chunk, 4)
+    let offset = distance(advance(c.peer.initial_tsn, r.head), tsn)
+    r.pending = true
+    if offset >= 0x80000000 {
+        r.duplicate = .Some(tsn)
+        return
+    }
+    if offset >= c.slots { return }
+    let index = (r.head + offset) % c.slots
+    if r.ring[index].bytes.len() != 0 {
+        r.duplicate = .Some(tsn)
+        return
+    }
+    r.ring[index].flags = chunk[1]
+    r.ring[index].stream = stream
+    r.ring[index].mid = if interleaved { std.bytes.load_u32_be(chunk, 12) }
+        else { std.bytes.load_u16_be(chunk, 10).to_u32() }
+    r.ring[index].consumed = false
+    r.ring[index].preserved = false
+    r.ring[index].fsn = if interleaved && chunk[1] & 2 == 0 { std.bytes.load_u32_be(chunk, 16) } else { 0 }
+    r.ring[index].ppid = std.bytes.load_u32_be(chunk, prefix - 4)
+    r.ring[index].bytes.push_bytes(chunk[prefix..chunk.len()])
+    if chunk[1] & 1 != 0 { r.complete += 1 }
+    r.occupied += 1
+    r.end = std.num.max(r.end, r.head + offset + 1)
+    while r.contiguous < r.end && r.ring[r.contiguous % c.slots].bytes.len() != 0 {
+        r.contiguous += 1
+    }
+}
+
+priv fn sack(mut r: Receiver, c: Config, mut out: Vec<u8>) {
+    header(mut out, c.local.port, c.peer.port, c.peer.tag)
+    out.push(3)
+    out.push(0)
+    out.push_u16_be(16)
+    out.push_u32_be(advance(c.peer.initial_tsn, r.contiguous + 0xffffffff))
+    out.push_u32_be(((c.slots - r.occupied) * (c.mtu - 28)).to_u32())
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    let cursor = r.contiguous
+    while cursor < r.end && out.len() + 4 <= c.mtu {
+        if r.ring[cursor % c.slots].bytes.len() == 0 {
+            cursor += 1
+            continue
+        }
+        out.push_u16_be((cursor - r.contiguous + 1).to_u16())
+        while cursor < r.end && r.ring[cursor % c.slots].bytes.len() != 0 { cursor += 1 }
+        out.push_u16_be((cursor - r.contiguous).to_u16())
+    }
+    out.put_u16_be(24, ((out.len() - 28) / 4).to_u16())
+    if r.duplicate is .Some(tsn) && out.len() + 4 <= c.mtu {
+        out.put_u16_be(26, 1)
+        out.push_u32_be(tsn)
+    }
+    out.put_u16_be(14, (out.len() - 12).to_u16())
+    seal(mut out)
+    r.duplicate = .None
+    r.pending = false
+}
+
+priv fn retire(mut r: Receiver, slots: u64) {
+    while r.head < r.contiguous && r.ring[r.head % slots].consumed {
+        r.ring[r.head % slots].bytes.clear()
+        r.head += 1
+        r.occupied -= 1
+    }
+}
+
+priv fn belongs(f: Fragment, stream: u16, mid: u32, ordered: bool) -> bool {
+    f.stream == stream && f.mid == mid && (f.flags & 4 == 0) == ordered
+}
+
+priv fn deliver(mut r: Receiver, c: Config, mut out: Vec<u8>) -> Option<Message> fails { Error } {
+    if r.complete == 0 {
+        if r.occupied == c.slots { fail .TooLarge }
+        return .None
+    }
+    for start in r.head..r.end {
+        let index = start % c.slots
+        if r.ring[index].bytes.len() == 0 || r.ring[index].consumed || r.ring[index].flags & 2 == 0 { continue }
+        let stream = r.ring[index].stream
+        let id = lane(c, stream)?
+        let ordered = r.ring[index].flags & 4 == 0
+        let mid = r.ring[index].mid
+        let ppid = r.ring[index].ppid
+        let preserved = r.ring[index].preserved
+        if ordered && !preserved && mid != r.sequence[id] { continue }
+        let count: u64 = 0
+        let length: u64 = 0
+        let limit = start
+        for cursor in start..r.end {
+            let slot = cursor % c.slots
+            if r.ring[slot].bytes.len() == 0 || r.ring[slot].consumed {
+                if c.features.interleaving { continue }
+                break
+            }
+            if !belongs(r.ring[slot], stream, mid, ordered) {
+                if c.features.interleaving { continue }
+                fail .InvalidPacket
+            }
+            if c.features.interleaving && r.ring[slot].fsn.to_u64() != count { break }
+            if !c.features.interleaving && r.ring[slot].ppid != ppid { fail .InvalidPacket }
+            if count > 0 && r.ring[slot].flags & 2 != 0 { fail .InvalidPacket }
+            count += 1
+            length += r.ring[slot].bytes.len()
+            if r.ring[slot].flags & 1 != 0 {
+                limit = cursor + 1
+                break
+            }
+        }
+        if limit == start { continue }
+        out.clear()
+        out.reserve_u8(length)
+        for cursor in start..limit {
+            let slot = cursor % c.slots
+            if !r.ring[slot].consumed && r.ring[slot].bytes.len() != 0 && belongs(r.ring[slot], stream, mid, ordered) {
+                out.push_bytes(r.ring[slot].bytes.view_of())
+                r.ring[slot].consumed = true
+            }
+        }
+        r.complete -= 1
+        if ordered && !preserved {
+            r.sequence[id] = advance(mid, 1)
+            if !c.features.interleaving { r.sequence[id] = r.sequence[id] & 65535 }
+        }
+        retire(mut r, c.slots)
+        r.pending = true
+        return .Some(Message { stream: stream, ppid: ppid, ordered: ordered })
+    }
+    if r.occupied == c.slots { fail .TooLarge }
+    .None
+}

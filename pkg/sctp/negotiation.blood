@@ -1,0 +1,133 @@
+namespace sctp
+
+priv fn extensions(mut packet: Vec<u8>, f: Features) {
+    if f.partial {
+        packet.push_u16_be(0xc000)
+        packet.push_u16_be(4)
+    }
+    if f.reset || f.interleaving || f.partial {
+        let at = packet.len()
+        packet.push_u16_be(0x8008)
+        packet.push_u16_be(0)
+        if f.reset { packet.push(130) }
+        if f.partial { packet.push(192) }
+        if f.interleaving {
+            packet.push(64)
+            if f.partial { packet.push(194) }
+        }
+        packet.put_u16_be(at + 2, (packet.len() - at).to_u16())
+    }
+    packet.put_u16_be(14, (packet.len() - 12).to_u16())
+}
+
+priv fn negotiate(chunk: [u8], offered: Features) -> Features fails { Error } {
+    if chunk.len() < 20 { fail .InvalidPacket }
+    let streams = std.num.min(offered.streams,
+        std.num.min(std.bytes.load_u16_be(chunk, 12), std.bytes.load_u16_be(chunk, 14)))
+    if streams == 0 { fail .InvalidPacket }
+    let reset = false
+    let interleaving = false
+    let forward = false
+    let combined = false
+    let pos: u64 = 20
+    while pos < chunk.len() {
+        if chunk.len() - pos < 4 { fail .InvalidPacket }
+        let kind = std.bytes.load_u16_be(chunk, pos)
+        let size = std.bytes.load_u16_be(chunk, pos + 2).to_u64()
+        if size < 4 || size > chunk.len() - pos { fail .InvalidPacket }
+        if kind == 0xc000 {
+            if size != 4 { fail .InvalidPacket }
+            forward = true
+        }
+        if kind == 0x8008 {
+            for i in pos + 4..pos + size {
+                match chunk[i] {
+                    130 => reset = true,
+                    64 => interleaving = true,
+                    192 => forward = true,
+                    194 => combined = true,
+                    _ => {},
+                }
+            }
+        }
+        pos += aligned(size)
+    }
+    interleaving = interleaving && offered.interleaving
+    Features {
+        streams: streams, reset: reset && offered.reset, interleaving: interleaving,
+        partial: offered.partial && (if interleaving { combined } else { forward }),
+    }
+}
+
+/// One pending passive open per authenticated lower-layer peer. Use a fresh, independent
+/// 32-byte random challenge per instance. The challenge indexes retained state for 60 seconds.
+pub struct Listener {
+    priv config: Config
+    priv challenge: Vec<u8>
+    priv reply: Vec<u8>
+    priv expires: u64
+    priv done: bool
+}
+
+pub fn Listener.new(local: Endpoint, port: u16, mtu: u64, slots: u64, ipv6: bool,
+    features: Features, challenge: [u8]) -> Listener fails { Error } {
+    validate(local, port, mtu, slots)?
+    if features.streams == 0 || challenge.len() != 32 || slots * (mtu - 32) < 1500 { fail .InvalidConfig }
+    let token = Vec.with_capacity<u8>(32)
+    token.push_bytes(challenge)
+    Listener {
+        config: Config {
+            local: local, peer: Endpoint { port: port, tag: 0, initial_tsn: 0 }, stream: 0,
+            mtu: mtu, slots: slots, ipv6: ipv6, peer_window: 0, features: features,
+        },
+        challenge: token, reply: Vec.with_capacity<u8>(mtu), expires: 0, done: false,
+    }
+}
+
+/// Return INIT ACK for this INIT. Retransmitted INITs use the same challenge and deadline.
+pub fn Listener.init(mut l: Listener, bytes: [u8], now: u64) -> [u8] from { l } fails { Error } {
+    let c = l.config
+    verify(bytes, c.peer.port, c.local.port, 0)?
+    if l.done || now > std.u64.MAX - 60000 || (l.expires != 0 && now >= l.expires) { fail .TimedOut }
+    let size = std.bytes.load_u16_be(bytes, 14).to_u64()
+    if bytes[12] != 1 || size < 20 || aligned(size) + 12 != bytes.len() { fail .InvalidPacket }
+    let peer = Endpoint { port: c.peer.port, tag: std.bytes.load_u32_be(bytes, 16),
+        initial_tsn: std.bytes.load_u32_be(bytes, 28) }
+    let window = std.bytes.load_u32_be(bytes, 20)
+    if peer.tag == 0 || window < 1500 { fail .InvalidPacket }
+    if l.expires != 0 {
+        if peer.tag != c.peer.tag || peer.initial_tsn != c.peer.initial_tsn { fail .WrongAssociation }
+        return l.reply.view_of()
+    }
+    let f = negotiate(bytes[12..12 + size], c.features)?
+    l.config.features = f
+    l.config.peer = peer
+    l.config.peer_window = window
+    l.expires = now + 60000
+    header(mut l.reply, c.local.port, peer.port, peer.tag)
+    l.reply.push_u32_be(0x02000000)
+    l.reply.push_u32_be(c.local.tag)
+    l.reply.push_u32_be((c.slots * (c.mtu - overhead(l.config))).to_u32())
+    l.reply.push_u16_be(f.streams)
+    l.reply.push_u16_be(f.streams)
+    l.reply.push_u32_be(c.local.initial_tsn)
+    l.reply.push_u16_be(7)
+    l.reply.push_u16_be(36)
+    l.reply.push_bytes(l.challenge.view_of())
+    extensions(mut l.reply, f)
+    seal(mut l.reply)
+    l.reply.view_of()
+}
+
+/// Allocate the association only after COOKIE ECHO. Poll it immediately to send COOKIE ACK.
+pub fn Listener.accept(mut l: Listener, bytes: [u8], now: u64) -> Association fails { Error } {
+    if l.done || l.expires == 0 || now >= l.expires || now < l.expires - 60000 { fail .TimedOut }
+    verify(bytes, l.config.peer.port, l.config.local.port, l.config.local.tag)?
+    if bytes[12] != 10 || std.bytes.load_u16_be(bytes, 14) != 36 ||
+        !std.bytes.eq(bytes[16..48], l.challenge.view_of()) { fail .InvalidPacket }
+    let a = Association.established(l.config)?
+    a.cookie = l.challenge.clone()
+    a.receive(bytes, now)?
+    l.done = true
+    a
+}

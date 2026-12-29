@@ -1,0 +1,52 @@
+namespace dtls
+
+@derive(Copy, Eq)
+pub enum Role {
+    Client
+    Server
+}
+
+@derive(Copy, Eq)
+pub enum State {
+    New
+    Handshaking
+    Connected
+    Closing
+    Closed
+    Failed
+}
+
+/// SHA-256 digest of the exact DER leaf certificate, as signaled by WebRTC.
+@derive(Copy, Eq)
+pub struct Fingerprint {
+    pub bytes: [u8; 32]
+}
+
+pub fn Fingerprint.parse(text: str) -> Fingerprint fails { std.Malformed } {
+    if text.len() != 95 { fail std.Malformed { at: text.len() } }
+    let compact = ""
+    for i in 0..32 {
+        let start = i * 3
+        if i != 0 && text.byte(start - 1) != 58 { fail std.Malformed { at: start - 1 } }
+        for j in start..start + 2 {
+            let b = text.byte(j)
+            if !(b >= 48 && b <= 57) && !(b >= 65 && b <= 70) && !(b >= 97 && b <= 102) {
+                fail std.Malformed { at: j }
+            }
+        }
+        compact.push(text[start..start + 2])
+    }
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(compact, mut bytes[0..32])?
+    Fingerprint { bytes: bytes }
+}
+
+pub fn Fingerprint.text(f: Fingerprint) -> str {
+    let hex = std.enc.hex_str_in(f.bytes, .Upper)
+    let result = ""
+    for i in 0..32 {
+        if i != 0 { result.push(":") }
+        result.push(hex[2 * i..2 * i + 2])
+    }
+    result
+}

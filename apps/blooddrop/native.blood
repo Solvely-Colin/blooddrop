@@ -1,0 +1,39 @@
+namespace blooddrop
+
+@derive(Copy)
+priv enum Failure {
+    Address
+    Rejected
+    Timeout
+    Transfer
+    File
+    Cancelled
+    Disconnected
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+priv fn pause() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(1000000))
+}
+
+/// The browser File API and JSON represent byte offsets using exact JS integers.
+priv const MAX_EXACT_OFFSET: u64 = 9007199254740991
+
+priv fn parent_of(path: str) -> str fails { Failure } {
+    std.path.parent_in(std.path.host_flavor(), path) ?? fail Failure.File
+}
+
+// Never pass a multi-component path to a relative open. A no-follow flag
+// alone protects only the last component. Close each parent on the way out.
+priv fn directory(path: str, depth: u64) -> std.os.DirFd needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let flavor = std.path.host_flavor()
+    if path.is_empty() || path == "." { return std.os.DirFd.open_dir_nofollow(".")? }
+    if path == ".." || std.path.is_root_in(flavor, path) { return std.os.DirFd.open_dir_nofollow(path)? }
+    if depth >= 256 { fail Failure.File }
+    let leaf = std.path.file_name_in(flavor, path) ?? fail Failure.File
+    std.os.validate_single_leaf_bytes_in(std.os.target() is .Windows, leaf)?
+    let parent = directory(parent_of(path)?, depth + 1)?
+    defer parent.close_quiet()
+    parent.open_dir_at_nofollow(leaf)?
+}

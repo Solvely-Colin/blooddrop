@@ -1,0 +1,160 @@
+namespace blooddrop
+
+// A private, dedicated Linux volume is required. All I/O stays relative to
+// the pinned directory, and only this receiver writes its hidden files.
+priv linear struct InboxFile {
+    priv dir: std.os.DirFd
+    priv fd: std.os.Fd
+    priv name: str
+    priv part: str
+    priv size: u64
+    priv digest: str
+    priv opened: std.sys.Stat
+    priv published: bool
+    priv hash: std.crypto.Sha256
+    priv buffer: std.bytes.Bytes
+    priv ready: bool = false
+    priv at: u64 = 0
+    priv pending: u64 = 0
+}
+
+priv fn inbox_name(name: str) -> bool {
+    !name.starts_with(".") && !name.contains("/") && blooddrop.flow.valid_path(name)
+}
+
+priv fn inbox_part(device: str, name: str, size: u64, digest: str) -> str {
+    let id = std.enc.hex_32(std.crypto.sha256("$device/$size/$digest/$name"))
+    ".blooddrop-$id.part"
+}
+
+priv fn inbox_entry(dir: std.os.DirFd, leaf: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = try { dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+    .Some(std.sys.stat_meta(raw))
+}
+
+priv fn inbox_open(root: str, device: str, name: str, size: u64, digest: str) -> InboxFile
+    needs { std.sys.Fs, std.os.Libc } fails { Failure, std.sys.IoError, std.os.Errno } {
+    if !inbox_name(name) || !digest_text(device) || !digest_text(digest) || size > MAX_EXACT_OFFSET {
+        fail Failure.Rejected
+    }
+    if !(std.os.target() is .Linux) || root.is_empty() { fail Failure.File }
+    let dir = directory(std.path.trim_dir_in(std.path.host_flavor(), root), 0)?
+    errdefer dir.close_quiet()
+    let raw = dir.borrow().fstat()?
+    let folder = std.sys.stat_meta(raw)
+    if (folder.mode & 0o777) != 0o700 || std.os.current_euid() != .Some(std.sys.stat_uid(raw)) {
+        fail Failure.File
+    }
+    let part = inbox_part(device, name, size, digest)
+    let final = inbox_entry(dir, name)?
+    let published = final.is_some()
+    if final is .Some(found) && (found.kind != .File || found.len != size) { fail Failure.File }
+    let leaf = if published { name } else { part }
+    let flags = if published { std.sys.open_flags(.ReadNonBlockNoFollow) }
+        else { std.sys.open_flags(.ReadWriteCreateNoFollow) | std.os.O_NONBLOCK }
+    let fd = dir.open_at_bytes(leaf, flags, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let stat = fd.fstat()?
+    let info = std.sys.stat_meta(stat)
+    if info.kind != .File || info.file_id().is_none() || info.dev != folder.dev ||
+        std.sys.stat_uid(stat) != std.sys.stat_uid(raw) || info.len > size ||
+        (!published && (info.mode & 0o7777) != 0o600) || inbox_entry(dir, leaf)? != .Some(info) {
+        fail Failure.File
+    }
+    if published && final != .Some(info) { fail Failure.File }
+    // A crash after linkat but before removal can leave exactly our two
+    // names for one inode. Never append to this inode or any other alias.
+    if info.nlink != 1 && !(published && info.nlink == 2 && inbox_entry(dir, part)? == .Some(info)) {
+        fail Failure.File
+    }
+    if !published && info.len == 0 { dir.sync()? }
+    InboxFile {
+        dir: move dir, fd: move fd, name: name.clone(), part, size, digest: digest.clone(),
+        opened: info, published, hash: std.crypto.Sha256.new(), buffer: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn InboxFile.offset(file: InboxFile) -> u64 { file.at }
+
+pub fn InboxFile.prefix(file: InboxFile) -> str {
+    let digest: [u8; 32] = [0; 32]
+    file.hash.finish_into(mut digest[0..32])
+    std.enc.hex_32(digest)
+}
+
+/// Advance one bounded prefix read. Pump the connection between calls.
+/// An existing destination must match in full before it counts as delivered.
+pub fn InboxFile.prepare(mut file: InboxFile) -> bool
+    needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if file.ready { return true }
+    if file.at < file.opened.len {
+        let count = std.num.min(READ_SIZE, file.opened.len - file.at)
+        file.buffer.clear()
+        if std.sys.Fs.read_at(file.fd, file.at, count, mut file.buffer)? != count { fail Failure.File }
+        file.hash.update(file.buffer.view_of())
+        file.at += count
+        if file.at < file.opened.len { return false }
+        file.buffer = std.bytes.Bytes.new()
+    }
+    if std.sys.Fs.stat_fd(file.fd)? != file.opened { fail Failure.File }
+    if file.at == file.size && file.prefix() != file.digest {
+        // A failed final hash leaves no usable resume cursor. Only a new
+        // attempt may reset its own complete, invalid private staging file.
+        if file.published || file.size == 0 { fail Failure.File }
+        std.sys.Fs.truncate(file.fd, 0)?
+        file.hash.reset()
+        file.at = 0
+    }
+    file.ready = true
+    true
+}
+
+pub fn InboxFile.append(mut file: InboxFile, data: [u8])
+    needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if !file.ready || file.published || data.len() > file.size - file.at { fail Failure.Rejected }
+    if std.sys.Fs.write_at(file.fd, file.at, data)? != data.len() { fail Failure.File }
+    file.hash.update(data)
+    file.at += data.len()
+    file.pending += data.len()
+    if file.pending >= 8 * 1024 * 1024 {
+        std.sys.Fs.sync(file.fd, .Ordered)?
+        file.pending = 0
+    }
+}
+
+/// Publish in one non-replacing operation. Keep the staging name until the
+/// verified destination is durable, including across a process restart.
+pub fn InboxFile.commit(mut file: InboxFile)
+    needs { std.sys.Fs, std.os.Libc } fails { Failure, std.sys.IoError, std.os.Errno } {
+    if !file.ready || file.at != file.size || file.prefix() != file.digest { fail Failure.Transfer }
+    let current = std.sys.Fs.stat_fd(file.fd)?
+    if current.file_id() != file.opened.file_id() || current.len != file.size { fail Failure.File }
+    if file.published {
+        if current != file.opened || inbox_entry(file.dir, file.name)? != .Some(current) { fail Failure.File }
+        if current.nlink == 1 { return }
+        if inbox_entry(file.dir, file.part)? != .Some(current) { fail Failure.File }
+    } else {
+        if current.nlink != 1 || inbox_entry(file.dir, file.part)? != .Some(current) { fail Failure.File }
+        std.sys.Fs.sync(file.fd, .Stable)?
+        file.pending = 0
+        file.dir.link_at_bytes(file.part, file.dir, file.name, 0)?
+        file.published = true
+    }
+    file.dir.sync()?
+    file.dir.unlink_at(file.part, 0)?
+    file.dir.sync()?
+}
+
+pub fn InboxFile.close(move file: InboxFile) needs { std.sys.Fs, std.os.Libc } {
+    if file.pending > 0 { let _ = (try std.sys.Fs.sync(file.fd, .Ordered)).ok() }
+    let InboxFile { fd, dir, .. } = move file
+    std.sys.Fs.close_quiet(move fd)
+    dir.close_quiet()
+}

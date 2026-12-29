@@ -1,0 +1,96 @@
+namespace blooddrop
+
+priv struct Resume {
+    priv offset: u64
+    priv root: str
+    priv prefix: str
+}
+
+priv fn count(text: str) -> u64 fails { Failure } {
+    if text.len() == 0 || text.len() > 16 { fail .Rejected }
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { fail .Rejected }
+    }
+    let result: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = result else { fail .Rejected }
+    n
+}
+
+priv fn digest_text(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let ch = text.byte(i)
+        if !(ch >= 48 && ch <= 57) && !(ch >= 97 && ch <= 102) { return false }
+    }
+    true
+}
+
+priv fn request(text: str, size: u64) -> Resume fails { Failure } {
+    if text == "accept" { return Resume { offset: 0, root: "", prefix: "" } }
+    let parts = text.split(" ")
+    if parts.len() != 4 || parts[0] != "resume" || !digest_text(parts[2]) || !digest_text(parts[3]) {
+        fail .Rejected
+    }
+    let offset = count(parts[1])?
+    if offset == 0 || offset > size { fail .Rejected }
+    Resume { offset: offset, root: parts[2].clone(), prefix: parts[3].clone() }
+}
+
+/// Hash a bounded portion per tick so ICE, timers and cancellation stay responsive.
+/// On resume the prefix ends at an exact byte offset, independent of the new MTU.
+priv struct Scan {
+    priv hash: std.crypto.Sha256
+    priv at: u64
+    priv prefix_ok: bool
+}
+
+priv fn new_scan() -> Scan {
+    Scan { hash: std.crypto.Sha256.new(), at: 0, prefix_ok: false }
+}
+
+priv fn scan_bytes(mut scan: Scan, resume: Resume, data: [u8]) {
+    scan.hash.update(data)
+    scan.at += data.len()
+    if scan.at == resume.offset {
+        let digest: [u8; 32] = [0; 32]
+        scan.hash.finish_into(mut digest[0..32])
+        scan.prefix_ok = std.crypto.ct_eq(std.enc.hex_32(digest), resume.prefix)
+    }
+}
+
+priv fn matches_source(scan: Scan, resume: Resume, digest: str) -> bool {
+    resume.offset == 0 || (scan.prefix_ok && std.crypto.ct_eq(resume.root, digest))
+}
+
+// Bound each file operation to one scan tick. Read whole channel messages so
+// the last message of a full window never straddles two positional reads.
+priv const READ_SIZE: u64 = 524288
+
+priv struct Reader {
+    priv bytes: std.bytes.Bytes
+    priv start: u64 = 0
+}
+
+priv fn source_bytes(mut reader: Reader, file: std.os.Fd, at: u64, n: u64, end: u64) -> [u8] from { reader }
+    needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if n == 0 || n > READ_SIZE || at > end || n > end - at { fail Failure.File }
+    if at < reader.start || at + n > reader.start + reader.bytes.len() {
+        let count = std.num.min(READ_SIZE / n * n, end - at)
+        reader.bytes.clear()
+        if std.sys.Fs.read_at(file, at, count, mut reader.bytes)? != count {
+            reader.bytes.clear()
+            fail Failure.File
+        }
+        reader.start = at
+    }
+    let from = at - reader.start
+    reader.bytes.view_of()[from..from + n]
+}
+
+priv fn decision(text: str, batch: bool, size: u64) -> Option<Resume> fails { Failure } {
+    if batch {
+        if text == "skip" { return .None }
+        if text != "accept" { fail Failure.Rejected }
+    }
+    .Some(request(text, size)?)
+}

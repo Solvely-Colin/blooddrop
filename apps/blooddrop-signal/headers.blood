@@ -1,0 +1,79 @@
+namespace blooddrop.signal
+
+// The hosted template emits one literal block of each kind. Hash exactly the
+// text the HTML parser sees, including whitespace and normalized newlines.
+priv fn inline_hash(page: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let .Ok(start) = try page.split_once(open) else { return .None }
+    if start.after.contains(open) { return .None }
+    let .Ok(block) = try start.after.split_once("</$tag>") else { return .None }
+    if block.before.is_empty() { return .None }
+    let text = block.before.replace("\r\n", "\n").replace("\r", "\n")
+    .Some(std.enc.base64_str(std.crypto.sha256(text), .Standard))
+}
+
+/// Pin exactly one script and one style in a self-contained local page.
+pub fn page_policy(page: str) -> Option<str> {
+    let .Some(script) = inline_hash(page, "script") else { return .None }
+    let .Some(style) = inline_hash(page, "style") else { return .None }
+    .Some(pinned_policy("'sha256-$script'", "'sha256-$style'"))
+}
+
+priv fn pinned_policy(scripts: str, styles: str) -> str {
+    "default-src 'none'; script-src $scripts 'wasm-unsafe-eval'; style-src $styles; font-src data:; connect-src 'self'; img-src data: blob: 'self'; media-src blob:; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+}
+
+// Only the six generated documents contribute pins. A 404 can be served at
+// any path, so emit one policy for the whole site without overlapping rules.
+priv const MAX_SITE_PAGE_BYTES: u64 = 8 * 1024 * 1024
+
+priv fn site_policy(root: str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    let scripts: Vec<str> = []
+    let styles: Vec<str> = []
+    for (file, scripted) in [
+        ("index.html", true), ("welcome/index.html", true), ("inbox/index.html", true),
+        ("help/index.html", false), ("privacy/index.html", false), ("404.html", false),
+    ] {
+        let path = std.path.join(root, file)
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SITE_PAGE_BYTES) else { return .None }
+        let .Ok(page) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+        // Reject additional or noncanonical tags, including external scripts.
+        // These are fixed templates, not arbitrary HTML documents.
+        let lower = std.text.ascii_lower_str(page)
+        let expected: u64 = if scripted { 1 } else { 0 }
+        if std.text.count(lower, "<style") != 1 || std.text.count(lower, "</style") != 1 ||
+            std.text.count(lower, "<script") != expected || std.text.count(lower, "</script") != expected {
+            return .None
+        }
+        let .Some(style) = inline_hash(page, "style") else { return .None }
+        let source = "'sha256-$style'"
+        if !styles.contains(source) { styles.push(move source) }
+        if scripted {
+            let .Some(script) = inline_hash(page, "script") else { return .None }
+            let pin = "'sha256-$script'"
+            if !scripts.contains(pin) { scripts.push(move pin) }
+        }
+    }
+    .Some(pinned_policy(std.text.join(scripts, " "), std.text.join(styles, " ")))
+}
+
+priv const PERMISSIONS: str = "camera=(self), microphone=(), geolocation=()"
+
+priv fn asset_headers(policy: str) -> str {
+    """
+    /*
+      Referrer-Policy: no-referrer
+      X-Content-Type-Options: nosniff
+      X-Frame-Options: DENY
+      Cross-Origin-Resource-Policy: same-origin
+      Permissions-Policy: $PERMISSIONS
+      Content-Security-Policy: $policy
+    /sw.js
+      Cache-Control: no-cache
+    /index.html
+      Cache-Control: no-cache
+    /
+      Cache-Control: no-cache
+    """
+}

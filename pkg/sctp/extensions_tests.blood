@@ -1,0 +1,297 @@
+namespace sctp
+
+priv fn enhanced(client: bool, interleave: bool) -> Config {
+    let c = config(client)
+    c.features = Features { streams: 4, interleaving: interleave, partial: true, reset: true }
+    c
+}
+
+test "active and passive opens negotiate features and repeat cookie ack" {
+    let c = enhanced(true, true)
+    let client = Connect.new(c.local, 5001, 1200, 32, false)?.with_features(c.features)?
+    let server = Listener.new(c.peer, 5000, 1200, 32, false,
+        Features { streams: 2, interleaving: true, partial: true }, b"01234567890123456789012345678901")?
+    let .Some(init) = client.poll(0)? else { assert false; return }
+    let reply = Vec.new<u8>()
+    reply.push_bytes(server.init(init, 1)?)
+    assert client.receive(reply.view_of(), 2)? is .None
+    let .Some(echo) = client.poll(2)? else { assert false; return }
+    let b = server.accept(echo, 3)?
+    let ack = packet(mut b, 3)?
+    b.receive(echo, 4)?
+    assert packet(mut b, 4)? == ack
+    let .Some(a) = client.receive(ack.view_of(), 5)? else { assert false; return }
+    assert a.features() == b.features()
+    assert a.features().streams == 2 && a.features().partial && a.features().interleaving
+    assert !a.features().reset
+    assert (try a.reset_stream(0)) is .Err(.Unsupported)
+    assert (try a.send_message(Message { stream: 2, ppid: 53 }, b"data", 6)) is .Err(.Unsupported)
+}
+
+test "I-DATA delivers a short second stream while the first fragment is missing" {
+    let a = Association.established(enhanced(true, true))?
+    let b = Association.established(enhanced(false, true))?
+    let big = Vec.filled<u8>(2600, 7)
+    a.send(53, big.view_of())?
+    let urgent = Message { stream: 1, ppid: 51 }
+    a.send_message(urgent, b"hi", 0)?
+    let first = packet(mut a, 0)?
+    assert first[12] == 64
+    let second = packet(mut a, 0)?
+    assert std.bytes.load_u16_be(second.view_of(), 20) == 1
+    b.receive(second.view_of(), 1)?
+    let out = Vec.new<u8>()
+    assert b.read_message(mut out)? == .Some(urgent)
+    assert std.bytes.eq(out.view_of(), b"hi")
+    let third = packet(mut a, 0)?
+    let fourth = packet(mut a, 0)?
+    b.receive(fourth.view_of(), 2)?
+    b.receive(first.view_of(), 3)?
+    assert b.read_message(mut out)? is .None
+    b.receive(third.view_of(), 4)?
+    assert b.read(mut out)? == .Some(53)
+    assert out == big && b.rx.occupied == 0
+}
+
+test "unordered messages bypass missing ordered data without consuming its sequence number" {
+    for mode in 0..2 {
+        let a = Association.established(enhanced(true, mode == 1))?
+        let b = Association.established(enhanced(false, mode == 1))?
+        a.send(53, b"first")?
+        let msg = Message { stream: 0, ppid: 53, ordered: false }
+        a.send_message(msg, b"second", 0)?
+        let first = packet(mut a, 0)?
+        let second = packet(mut a, 0)?
+        b.receive(second.view_of(), 1)?
+        let out = Vec.new<u8>()
+        assert b.read_message(mut out)? == .Some(msg)
+        assert std.bytes.eq(out.view_of(), b"second")
+        b.receive(first.view_of(), 2)?
+        assert b.read(mut out)? == .Some(53)
+        assert std.bytes.eq(out.view_of(), b"first")
+        assert b.read(mut out)? is .None
+    }
+}
+
+test "abandon missing fragments with forward TSN and retry a lost skip" {
+    for mode in 0..4 {
+        let interleave = mode % 2 == 1
+        let a = Association.established(enhanced(true, interleave))?
+        let b = Association.established(enhanced(false, interleave))?
+        let policy: Reliability = if mode < 2 { .MaxRetransmits(0) } else { .LifetimeMillis(50) }
+        let payload = Vec.filled<u8>(1700, 0)
+        a.send_message(Message { stream: 0, ppid: 53, reliability: policy }, payload.view_of(), 0)?
+        a.send(53, b"keep")?
+        let first = packet(mut a, 0)?
+        b.receive(first.view_of(), 1)?
+        let _ = packet(mut a, 0)?
+        let next = packet(mut a, 0)?
+        b.receive(next.view_of(), 2)?
+        let ack = packet(mut b, 2)?
+        a.receive(ack.view_of(), 3)?
+        let when: u64 = if mode < 2 { 1003 } else { 50 }
+        assert a.deadline() == .Some(when)
+        let skip = packet(mut a, when)?
+        assert skip[12] == (if interleave { 194 } else { 192 })
+        assert packet(mut a, when + 1000)? == skip
+        b.receive(skip.view_of(), when + 1001)?
+        let out = Vec.new<u8>()
+        assert b.read(mut out)? == .Some(53)
+        assert std.bytes.eq(out.view_of(), b"keep")
+        let done = packet(mut b, when + 1002)?
+        a.receive(done.view_of(), when + 1003)?
+        assert a.buffered() == 0 && a.abandoned() == 1
+    }
+}
+
+test "reset one stream with lost response and preserve the other sequence" {
+    let a = Association.established(enhanced(true, true))?
+    let b = Association.established(enhanced(false, true))?
+    let out = Vec.new<u8>()
+    for stream in 0..2 {
+        a.send_message(Message { stream: stream.to_u16(), ppid: 53 }, b"data", 0)?
+        let data = packet(mut a, 0)?
+        b.receive(data.view_of(), 1)?
+        assert b.read(mut out)? == .Some(53)
+    }
+    let ack = packet(mut b, 2)?
+    a.receive(ack.view_of(), 3)?
+    a.reset_stream(1)?
+    let request = packet(mut a, 4)?
+    b.receive(request.view_of(), 5)?
+    assert b.take_incoming_reset() == .Some(1)
+    let _ = packet(mut b, 6)?
+    let retry = packet(mut a, 1004)?
+    b.receive(retry.view_of(), 1005)?
+    assert b.take_incoming_reset() is .None
+    let response = packet(mut b, 1006)?
+    a.receive(response.view_of(), 1007)?
+    assert a.take_outgoing_reset() == .Some(1)
+    assert a.tx.ordered[1] == 0 && a.tx.ordered[0] == 1
+    assert b.rx.sequence[1] == 0 && b.rx.sequence[0] == 1
+}
+
+test "padded heartbeat probes converge despite loss and never inflate congestion accounting" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.discover_mtu(512, 1234, 0)?
+    let now: u64 = 0
+    for attempt in 0..40 {
+        if !a.is_probing() { break }
+        if a.poll(now)? is .Some(frame) {
+            assert frame[12] == 4 && frame[32] == 132
+            if frame.len() <= 1036 && attempt != 0 {
+                b.receive(frame, now)?
+                let ack = packet(mut b, now)?
+                a.receive(ack.view_of(), now + 2)?
+            }
+        }
+        now = a.deadline() ?? now + 2
+    }
+    assert a.path_mtu() == 1036 && !a.is_probing()
+    assert a.retransmissions() == 0
+    let data = Vec.filled<u8>(1200, 1)
+    a.send(53, data.view_of())?
+    assert packet(mut a, now)?.len() == 1036
+}
+
+test "expiry preserves complete unread messages before a skipped message" {
+    for mode in 0..2 {
+        let a = Association.established(enhanced(true, mode == 1))?
+        let b = Association.established(enhanced(false, mode == 1))?
+        a.send(53, b"preserve")?
+        let first = packet(mut a, 0)?
+        b.receive(first.view_of(), 1)?
+        let ack = packet(mut b, 1)?
+        a.receive(ack.view_of(), 2)?
+        a.send_message(Message { stream: 0, ppid: 53, reliability: .LifetimeMillis(1) }, b"expire", 3)?
+        a.send(53, b"last")?
+        let skip = packet(mut a, 5)?
+        b.receive(skip.view_of(), 6)?
+        let confirm = packet(mut b, 6)?
+        a.receive(confirm.view_of(), 7)?
+        let last = packet(mut a, 7)?
+        b.receive(last.view_of(), 8)?
+        let out = Vec.new<u8>()
+        assert b.read(mut out)? == .Some(53)
+        assert std.bytes.eq(out.view_of(), b"preserve")
+        assert b.read(mut out)? == .Some(53)
+        assert std.bytes.eq(out.view_of(), b"last")
+        assert b.read(mut out)? is .None
+    }
+}
+
+test "reset waits until the application consumes pending input" {
+    let a = Association.established(enhanced(true, false))?
+    let b = Association.established(enhanced(false, false))?
+    a.send(53, b"unread")?
+    let frame = packet(mut a, 0)?
+    b.receive(frame.view_of(), 0)?
+    let ack = packet(mut b, 0)?
+    a.receive(ack.view_of(), 1)?
+    a.reset_stream(0)?
+    let req = packet(mut a, 1)?
+    b.receive(req.view_of(), 2)?
+    let wait = packet(mut b, 2)?
+    a.receive(wait.view_of(), 3)?
+    assert a.take_outgoing_reset() is .None
+    assert (try a.send(53, b"held")) is .Err(.WouldBlock)
+    let out = Vec.new<u8>()
+    assert b.read(mut out)? == .Some(53)
+    assert std.bytes.eq(out.view_of(), b"unread")
+    let _ = packet(mut b, 4)?
+    let retry = packet(mut a, 1001)?
+    b.receive(retry.view_of(), 1002)?
+    let accepted = packet(mut b, 1002)?
+    a.receive(accepted.view_of(), 1003)?
+    assert a.take_outgoing_reset() == .Some(0)
+    a.send(53, b"next")?
+    let fresh = packet(mut a, 1004)?
+    b.receive(fresh.view_of(), 1004)?
+    assert b.read(mut out)? == .Some(53)
+    assert std.bytes.eq(out.view_of(), b"next")
+}
+
+test "listener rejects another challenge and expires its pending open" {
+    let c = config(true)
+    let client = Connect.new(c.local, 5001, 1200, 32, false)?
+    let server = Listener.new(c.peer, 5000, 1200, 32, false, Features {}, b"01234567890123456789012345678901")?
+    let .Some(init) = client.poll(0)? else { assert false; return }
+    let reply = Vec.new<u8>()
+    reply.push_bytes(server.init(init, 1)?)
+    let _ = client.receive(reply.view_of(), 2)?
+    let .Some(echo) = client.poll(2)? else { assert false; return }
+    let wrong = Vec.new<u8>()
+    wrong.push_bytes(echo)
+    wrong[20] = 255
+    wrong.put_u32_le(8, 0)
+    seal(mut wrong)
+    assert (try server.accept(wrong.view_of(), 3)) is .Err(.InvalidPacket)
+    assert (try server.accept(echo, 60001)) is .Err(.TimedOut)
+}
+
+test "crossed INITs converge on one association at each end" {
+    let c = enhanced(true, true)
+    let a = Connect.new(c.local, 5001, 1200, 32, false)?.with_features(c.features)?
+    let b = Connect.new(c.peer, 5000, 1200, 32, false)?.with_features(c.features)?
+    let left = Vec.new<u8>()
+    let right = Vec.new<u8>()
+    let .Some(one) = a.poll(0)? else { assert false; return }
+    left.push_bytes(one)
+    let .Some(two) = b.poll(0)? else { assert false; return }
+    right.push_bytes(two)
+    let first = a.reply_to_init(right.view_of(), b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1)?
+    let second = b.reply_to_init(left.view_of(), b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1)?
+    assert a.receive(second.view_of(), 2)? is .None
+    assert b.receive(first.view_of(), 2)? is .None
+    let .Some(echo_a) = a.poll(2)? else { assert false; return }
+    let .Some(echo_b) = b.poll(2)? else { assert false; return }
+    left.clear()
+    right.clear()
+    left.push_bytes(echo_a)
+    right.push_bytes(echo_b)
+    let .Some(sender) = a.receive(right.view_of(), 3)? else { assert false; return }
+    let .Some(receiver) = b.receive(left.view_of(), 3)? else { assert false; return }
+    let ack_a = packet(mut sender, 4)?
+    let ack_b = packet(mut receiver, 4)?
+    sender.receive(ack_b.view_of(), 5)?
+    receiver.receive(ack_a.view_of(), 5)?
+    sender.send(53, b"data")?
+    let data = packet(mut sender, 6)?
+    receiver.receive(data.view_of(), 7)?
+    let out = Vec.new<u8>()
+    assert receiver.read(mut out)? == .Some(53)
+    assert std.bytes.eq(out.view_of(), b"data")
+}
+
+test "supported extensions alone negotiate Pion forward TSN, never assume I-FORWARD-TSN" {
+    let offered = enhanced(true, true).features
+    let bytes = Vec.filled<u8>(20, 0)
+    bytes.put_u16_be(12, 4)
+    bytes.put_u16_be(14, 4)
+    bytes.push_bytes(b"\x80\x08\x00\x08\x82\xc0\x40\xc2")
+    assert negotiate(bytes.view_of(), offered)? == offered
+    bytes[27] = 0
+    assert !negotiate(bytes.view_of(), offered)?.partial
+    bytes[26] = 0
+    assert negotiate(bytes.view_of(), offered)?.partial
+    let a = Association.established(config(true))?
+    let message = Message { stream: 0, ppid: 53, reliability: .MaxRetransmits(0) }
+    assert (try a.send_message(message, b"held", 0)) is .Err(.Unsupported)
+}
+
+test "invalid probe acknowledgments cannot grow the payload limit" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.discover_mtu(800, 33, 0)?
+    let data = packet(mut a, 0)?
+    b.receive(data.view_of(), 1)?
+    let response = packet(mut b, 2)?
+    response[23] = 123
+    response.put_u32_le(8, 0)
+    seal(mut response)
+    a.receive(response.view_of(), 3)?
+    assert a.path_mtu() == 800 && a.is_probing()
+    a.reset_path(true, 4)?
+    assert !a.is_probing() && a.path_mtu() == 800
+}

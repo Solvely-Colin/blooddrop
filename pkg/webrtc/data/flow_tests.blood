@@ -1,0 +1,92 @@
+namespace webrtc.data
+
+test "limits reject impossible queues and reserved stream id" {
+    assert (try Channel.new(.Client, 65535, limits())) is .Err(.InvalidStream)
+    let bad = limits()
+    bad.capacity = 3
+    assert (try Channel.new(.Client, 2, bad)) is .Err(.InvalidLimits)
+    bad.capacity = 12
+    bad.send = 0
+    assert (try Channel.new(.Client, 2, bad)) is .Err(.InvalidLimits)
+    bad.send = 1
+    bad.receive = 0
+    assert (try Channel.new(.Client, 2, bad)) is .Err(.InvalidLimits)
+}
+
+test "shrink under load, resume once, then grow within capacity" {
+    let c = Channel.new(.Client, 0, limits())?
+    let _ = c.open(options(true))?
+    assert (try c.reserve(.Binary, b"12345")) is .Err(.TooLarge)
+    for i in 0..3 {
+        let _ = c.reserve(.Binary, b"data")?
+    }
+    assert (try c.reserve(.Binary, b"")) is .Err(.WouldBlock)
+    assert (try c.release(13)) is .Err(.InvalidRelease)
+    assert (try c.set_window(3)) is .Err(.InvalidLimits)
+    assert (try c.set_window(13)) is .Err(.InvalidLimits)
+    assert !c.set_window(8)?
+    assert c.buffered() == 12 && c.available() == 0
+    assert !c.release(7)?
+    assert c.available() == 3
+    assert (try c.reserve(.Binary, b"data")) is .Err(.WouldBlock)
+    assert c.release(1)?
+    assert !c.release(1)?
+    let _ = c.reserve(.Binary, b"data")?
+    assert c.set_window(12)?
+    assert !c.release(7)?
+    assert c.buffered() == 0
+}
+
+test "bursts, stalls and resizing preserve every outstanding byte" (seed: u64, mut random: std.Tape) {
+    let c = Channel.new(.Client, 0, limits())?
+    let _ = c.open(options(true))?
+    let payload: Vec<u8> = [0, 1, 2, 3]
+    let queued: u64 = 0
+    let window: u64 = 12
+    for step in 0..128 {
+        let action = random.pick(4)
+        if action == 0 {
+            window = 4 + random.pick(9)
+            let _ = c.set_window(window)?
+        } else if action == 1 {
+            let drained = random.pick(queued + 1)
+            let _ = c.release(drained)?
+            queued -= drained
+        } else {
+            let size = random.pick(5)
+            let cost = if size == 0 { 1 } else { size }
+            if queued + cost <= window {
+                let delivery = c.reserve(.Binary, payload.slice(0, size))?
+                assert delivery.payload.len() == cost
+                queued += cost
+            } else {
+                assert (try c.reserve(.Binary, payload.slice(0, size))) is .Err(.WouldBlock)
+            }
+        }
+        assert c.buffered() == queued && queued <= 12
+        assert c.available() <= 4
+        assert (c.available() == 0) == (queued >= window)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn transfer(mut sender: Channel, mut receiver: Channel, bytes: [u8]) fails { Error } {
+    for i in 0..1024 {
+        let packet = sender.reserve(.Binary, bytes)?
+        assert receiver.receive(packet.ppid, packet.ordered, packet.payload)? is .Binary
+        assert packet.payload.len() == bytes.len()
+        let _ = sender.release(bytes.len())?
+    }
+}
+
+test "binary path reuses a caller buffer for 1024 sends without heap allocation" {
+    let config = Limits { send: 16384, receive: 16384, capacity: 65536 }
+    let sender = Channel.new(.Client, 0, config)?
+    let receiver = Channel.new(.Server, 0, config)?
+    let open = sender.open(options(true))?
+    let .Accepted(ack) = receiver.receive(50, true, open.view_of())? else { assert false; return }
+    let _ = sender.receive(50, true, ack.view_of())?
+    let bytes = Vec.filled<u8>(16384, 42)
+    transfer(mut sender, mut receiver, bytes.view_of())?
+    assert sender.buffered() == 0
+}

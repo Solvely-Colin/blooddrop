@@ -1,0 +1,113 @@
+namespace http
+
+// The reactor owns each handle until close or close_notify, including
+// after a failed handshake. A keyed lease keeps the linear connection
+// exclusive while the provider runs and rejects stale generations.
+priv linear struct ProviderConnection {
+    priv conn: tls.Conn
+}
+
+priv const PROVIDER_KEY: std.hot.BoxKey<ProviderConnection> = std.hot.box_key<ProviderConnection>()
+
+priv fn provider_lease(handle: u64) -> (std.hot.BoxLease<ProviderConnection>, ProviderConnection)
+    fails { ClientTlsError } {
+    match std.hot.try_box_lease<ProviderConnection>(handle, PROVIDER_KEY) {
+        .Claimed(pair) => move pair,
+        .Busy | .Invalid => fail ClientTlsError.of(.Closed),
+    }
+}
+
+// tls.Tls takes vectors. Transfer the backing buffers in both directions
+// so calls preserve unconsumed input and already queued output.
+priv fn provider_bytes(mut bytes: std.bytes.Bytes) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(std.mem.replace(mut bytes, std.bytes.Bytes.new()))
+}
+
+/// Use an explicitly provided tls.Tls backend with Client.ReactorWithTls.
+/// The reactor supplies the peer name, trust store and verification time.
+/// There is no default backend or plaintext fallback.
+pub layer http.ClientTls.Provider: ClientTls needs { tls.Tls } {
+    fn uses_platform_roots() -> bool { false }
+
+    fn open(host: ClientTlsHost, _port: u16, alpn: [str], roots: ClientTlsRoots,
+        seed: [u8; 32], now: std.time.Timestamp) -> u64 fails { ClientTlsError } {
+        let .Some(store) = roots.store else { fail ClientTlsError.of(.Disabled) }
+        let conn = try {
+            tls.Tls.open_client(client_tls_server_name(host), store, alpn, [], seed, now)?
+        } catch {
+            err => fail ClientTlsError { err },
+        }
+        match std.hot.try_box_new_shared_with_key<ProviderConnection>(ProviderConnection { conn: move conn }, PROVIDER_KEY) {
+            .Ok(handle) => handle,
+            .Err(back) => {
+                let ProviderConnection { conn: failed } = move back
+                tls.Tls.close(move failed)
+                fail ClientTlsError.of(.Protocol)
+            },
+        }
+    }
+
+    fn step(handle: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ClientTlsStep fails { ClientTlsError } {
+        let (lease, session) = provider_lease(handle)?
+        defer std.hot.box_restore<ProviderConnection>(move lease, move session)
+        let input = provider_bytes(mut rx)
+        let output = provider_bytes(mut tx)
+        let result = try tls.Tls.step(session.conn, mut input, mut output)
+        rx = std.bytes.Bytes.from_vec(move input)
+        tx = std.bytes.Bytes.from_vec(move output)
+        match move result {
+            .Ok(.NeedMore) => .NeedMore,
+            .Ok(.Established { peer }) => .Established { alpn: peer.alpn },
+            .Err(err) => fail ClientTlsError { err },
+        }
+    }
+
+    fn open_record(handle: u64, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes)
+        -> ClientTlsOpen fails { ClientTlsError } {
+        let (lease, session) = provider_lease(handle)?
+        defer std.hot.box_restore<ProviderConnection>(move lease, move session)
+        let input = provider_bytes(mut rx)
+        let data = provider_bytes(mut plain)
+        let output = provider_bytes(mut tx)
+        let result = try tls.Tls.open_record(session.conn, mut input, mut data, mut output)
+        rx = std.bytes.Bytes.from_vec(move input)
+        plain = std.bytes.Bytes.from_vec(move data)
+        tx = std.bytes.Bytes.from_vec(move output)
+        match move result {
+            .Ok(.NeedMore) => .NeedMore,
+            .Ok(.Data) => .Data,
+            .Ok(.Handled) => .Handled,
+            .Ok(.PeerClosed) => .PeerClosed,
+            .Err(err) => fail ClientTlsError { err: err.clone() },
+        }
+    }
+
+    fn seal_pair(handle: u64, head: [u8], body: [u8], mut tx: std.bytes.Bytes) fails { ClientTlsError } {
+        let (lease, session) = provider_lease(handle)?
+        defer std.hot.box_restore<ProviderConnection>(move lease, move session)
+        let output = provider_bytes(mut tx)
+        let result = try tls.Tls.seal_pair(session.conn, head, body, mut output)
+        tx = std.bytes.Bytes.from_vec(move output)
+        match move result {
+            .Ok(_) => (),
+            .Err(err) => fail ClientTlsError { err },
+        }
+    }
+
+    fn close_notify(handle: u64, mut tx: std.bytes.Bytes) -> bool {
+        let .Ok((lease, session)) = try provider_lease(handle) else { return false }
+        let ProviderConnection { conn } = move session
+        std.hot.box_retire_wipe<ProviderConnection>(move lease)
+        let output = provider_bytes(mut tx)
+        let sent = tls.Tls.close_notify(move conn, mut output)
+        tx = std.bytes.Bytes.from_vec(move output)
+        sent
+    }
+
+    fn close(handle: u64) {
+        let .Ok((lease, session)) = try provider_lease(handle) else { return }
+        let ProviderConnection { conn } = move session
+        std.hot.box_retire_wipe<ProviderConnection>(move lease)
+        tls.Tls.close(move conn)
+    }
+}

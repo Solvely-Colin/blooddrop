@@ -1,0 +1,283 @@
+namespace sctp
+
+priv struct Flight {
+    priv packet: Vec<u8>
+    priv sent: u64
+    priv attempts: u64
+    priv missing: u64
+    priv acknowledged: bool
+    priv message: Message
+    priv mid: u32
+    priv group: u64
+    priv expiry: u64
+    priv abandoned: bool
+}
+
+priv struct Sender {
+    priv ring: Vec<Flight>
+    priv ordered: Vec<u32>
+    priv unordered: Vec<u32>
+    priv previous: u16
+    priv waiting: Vec<u64>
+    priv abandoned: u64
+    priv forward: Vec<u8>
+    priv forward_due: u64
+    priv payload: u64
+    priv head: u64
+    priv next: u64
+    priv end: u64
+    priv outstanding: u64
+    priv queued: u64
+    priv peer_window: u64
+    priv window: u64
+    priv threshold: u64
+    priv credit: u64
+    priv smoothed: u64
+    priv variation: u64
+    priv timeout: u64
+    priv deadline: u64
+    priv timeout_end: u64 = 0
+    priv timeout_sent: u64 = 0
+    priv gap_retry: Option<u64> = .None
+    priv recovery: u64
+    priv selective_end: u64
+    priv path_start: u64
+    priv retries: u64
+    priv probe: bool
+}
+
+priv fn initial_window(c: Config) -> u64 {
+    let unit = c.mtu - 12
+    let floor: u64 = if c.ipv6 { 4344 } else { 4404 }
+    std.num.min(4 * unit, std.num.max(2 * unit, floor))
+}
+
+priv fn sender(c: Config) -> Sender {
+    let ring = Vec.with_capacity<Flight>(c.slots)
+    for i in 0..c.slots {
+        ring.push(Flight {
+            packet: Vec.with_capacity<u8>(c.mtu),
+            message: Message { stream: 0, ppid: 0 }, mid: 0, group: 0, expiry: 0, abandoned: false, sent: 0, attempts: 0, missing: 0, acknowledged: false,
+        })
+    }
+    Sender {
+        ring: ring,
+        ordered: Vec.filled<u32>(c.features.streams.to_u64(), 0),
+        unordered: Vec.filled<u32>(c.features.streams.to_u64(), 0),
+        waiting: Vec.filled<u64>(c.features.streams.to_u64(), 0),
+        previous: 65535, abandoned: 0, forward: Vec.with_capacity<u8>(c.mtu), forward_due: 0,
+        payload: c.mtu - overhead(c), head: 0, next: 0, end: 0, outstanding: 0, queued: 0,
+        peer_window: c.peer_window.to_u64(),
+        window: initial_window(c),
+        threshold: c.peer_window.to_u64(), credit: 0, smoothed: 0, variation: 0,
+        timeout: 1000, deadline: 0, recovery: 0, selective_end: 0, path_start: 0, retries: 0, probe: false,
+    }
+}
+
+pub fn Association.buffered(a: Association) -> u64 { a.tx.queued }
+
+pub fn Association.available(a: Association) -> u64 {
+    if a.state != .Established { return 0 }
+    (a.config.slots - (a.tx.end - a.tx.head)) * a.tx.payload
+}
+
+pub fn Association.congestion_window(a: Association) -> u64 { a.tx.window }
+
+pub fn Association.retransmissions(a: Association) -> u64 { a.tx.retries }
+
+/// Call after the lower layer confirms the new path still supports the configured MTU.
+/// Preserve the queue and peer credit while discarding the previous path's timing history.
+pub fn Association.reset_path(mut a: Association, ipv6: bool, now: u64) fails { Error } {
+    tick(mut a, now)?
+    a.discovery.upper = a.discovery.lower
+    a.config.ipv6 = ipv6
+    a.tx.path_start = a.tx.next
+    a.tx.recovery = a.tx.next
+    a.tx.gap_retry = .None
+    a.tx.window = initial_window(a.config)
+    a.tx.threshold = a.config.peer_window.to_u64()
+    a.tx.credit = 0
+    a.tx.smoothed = 0
+    a.tx.variation = 0
+    a.tx.timeout = 1000
+    a.tx.deadline = now + a.tx.timeout
+    for i in a.tx.head..a.tx.next {
+        a.tx.ring[i % a.config.slots].missing = 0
+    }
+}
+
+/// Wake for loss recovery even if no new packet arrives.
+pub fn Association.deadline(a: Association) -> Option<u64> {
+    if a.state == .Closed || a.state == .Aborted { return .None }
+    let due = transport_deadline(a)
+    if a.is_probing() && a.state == .Established {
+        due = .Some(std.num.min(a.discovery.due, due ?? std.u64.MAX))
+    }
+    if a.reset.sending is .Some(_) { return .Some(std.num.min(a.reset.due, due ?? std.u64.MAX)) }
+    due
+}
+
+priv fn transport_deadline(a: Association) -> Option<u64> {
+    if a.state == .Closed || a.state == .Aborted { return .None }
+    if a.state == .ShutdownSent || a.state == .ShutdownAckSent { return .Some(a.close_due) }
+    if a.tx.head == a.tx.end { return .None }
+    let first = a.tx.head % a.config.slots
+    if a.tx.ring[first].abandoned { return .Some(a.tx.forward_due) }
+    let expiry = a.tx.ring[first].expiry
+    if a.tx.head == a.tx.next {
+        if expiry != std.u64.MAX { return .Some(expiry) }
+        return .None
+    }
+    .Some(std.num.min(a.tx.deadline, expiry))
+}
+
+priv fn prepare(mut f: Flight, c: Config, message: Message, mid: u32, group: u64,
+    expiry: u64, fragment: u32, flags: u8, data: [u8]) {
+    header(mut f.packet, c.local.port, c.peer.port, c.peer.tag)
+    f.packet.push(if c.features.interleaving { 64 } else { 0 })
+    f.packet.push(flags)
+    f.packet.push_u16_be((data.len() + overhead(c) - 12).to_u16())
+    f.packet.push_u32_be(0)
+    f.packet.push_u16_be(message.stream)
+    if c.features.interleaving {
+        f.packet.push_u16_be(0)
+        f.packet.push_u32_be(mid)
+        f.packet.push_u32_be(if fragment == 0 { message.ppid } else { fragment })
+    } else {
+        f.packet.push_u16_be(if message.ordered { (mid & 65535).to_u16() } else { 0 })
+        f.packet.push_u32_be(message.ppid)
+    }
+    f.packet.push_bytes(data)
+    while f.packet.len() % 4 != 0 { f.packet.push(0) }
+    f.message = message
+    f.mid = mid
+    f.group = group
+    f.expiry = expiry
+    f.abandoned = false
+    f.attempts = 0
+    f.missing = 0
+    f.acknowledged = false
+}
+
+priv fn enqueue(mut s: Sender, c: Config, stream: u64, message: Message, bytes: [u8], now: u64) fails { Error } {
+    let capacity = s.payload
+    if bytes.len() == 0 { fail .InvalidPacket }
+    if bytes.len() > c.slots * capacity { fail .TooLarge }
+    if bytes.len() > (c.slots - (s.end - s.head)) * capacity { fail .WouldBlock }
+    let mid = if message.ordered { s.ordered[stream] } else { s.unordered[stream] }
+    let expiry = if message.reliability is .LifetimeMillis(ms) {
+        now + std.num.min(ms.to_u64(), std.u64.MAX - now)
+    } else { std.u64.MAX }
+    let group = s.end
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let end = std.num.min(offset + capacity, bytes.len())
+        let flags: u8 = if offset == 0 { 2 } else { 0 }
+        if end == bytes.len() { flags += 1 }
+        if !message.ordered { flags += 4 }
+        prepare(mut s.ring[s.end % c.slots], c, message, mid, group, expiry,
+            (s.end - group).to_u32(), flags, bytes[offset..end])
+        offset = end
+        s.end += 1
+    }
+    if c.features.interleaving { s.waiting[stream] += s.end - group }
+    s.queued += bytes.len()
+    if message.ordered { s.ordered[stream] = advance(mid, 1) }
+    else { s.unordered[stream] = advance(mid, 1) }
+}
+
+/// Only unsent fragments are reordered. TSNs are assigned when a packet first leaves.
+priv fn schedule(mut s: Sender, c: Config) {
+    if !c.features.interleaving || c.features.streams == 1 || s.next == s.end { return }
+    if s.previous != 65535 && s.waiting[s.previous.to_u64()] == s.end - s.next { return }
+    let cursor = s.next
+    while cursor < s.end && s.ring[cursor % c.slots].message.stream == s.previous {
+        if !(s.ring[cursor % c.slots].message.reliability is .Reliable) { return }
+        cursor += 1
+    }
+    if cursor == s.end || !(s.ring[cursor % c.slots].message.reliability is .Reliable) { return }
+    while cursor > s.next {
+        s.ring.swap(cursor % c.slots, (cursor - 1) % c.slots)
+        cursor -= 1
+    }
+}
+
+priv fn reduce(mut s: Sender, unit: u64) {
+    s.threshold = std.num.max(s.window / 2, 4 * unit)
+    s.credit = 0
+    s.recovery = s.next
+}
+
+priv fn in_fast_recovery(s: Sender) -> bool {
+    // Route changes and T3 loss also freeze growth but are not Fast Recovery.
+    s.head < s.recovery && s.head >= s.path_start && s.head >= s.timeout_end
+}
+
+priv fn transmit(mut s: Sender, c: Config, now: u64) -> Option<[u8]> from { s } fails { Error } {
+    let unit = s.payload + overhead(c) - 12
+    if c.features.partial {
+        if skip_expired(mut s, c, now)? { return .Some(s.forward.view_of()) }
+        if s.head < s.next && s.ring[s.head % c.slots].abandoned { return .None }
+    }
+    let cursor = s.next
+    if s.head < s.next && now >= s.deadline {
+        cursor = s.head
+        if s.ring[cursor % c.slots].attempts >= 11 { fail .TimedOut }
+        if !s.probe {
+            reduce(mut s, unit)
+            s.window = unit
+            s.timeout_end = s.next
+            s.timeout_sent = s.head + 1
+        }
+        s.timeout = std.num.min(s.timeout * 2, 60000)
+        s.deadline = now + s.timeout
+    } else if s.head < s.timeout_end && s.head >= s.timeout_sent &&
+        s.ring[s.head % c.slots].message.reliability == .Reliable {
+        // A cumulative ACK advanced past the single timeout retransmission.
+        // Resume the next outstanding reliable chunk without waiting another RTO.
+        cursor = s.head
+        if s.ring[cursor % c.slots].attempts >= 11 { fail .TimedOut }
+        s.timeout_sent = cursor + 1
+        s.deadline = now + s.timeout
+    } else if s.head < s.next && s.ring[s.head % c.slots].missing >= 3 &&
+        s.ring[s.head % c.slots].attempts == 1 {
+        cursor = s.head
+        if s.head >= s.recovery {
+            reduce(mut s, unit)
+            s.window = s.threshold
+        }
+        s.deadline = now + s.timeout
+    } else if s.gap_retry is .Some(retry) && in_fast_recovery(s) && s.outstanding <= s.window {
+        // Only the first fast retransmission may ignore cwnd or restart T3.
+        // The retry already counts in outstanding. Do not charge its bytes twice.
+        cursor = retry
+        s.gap_retry = .None
+    } else {
+        if s.next == s.end { return .None }
+        if s.outstanding >= s.window { return .None }
+        schedule(mut s, c)
+        if s.ring[cursor % c.slots].expiry <= now { return .None }
+        let size = s.ring[cursor % c.slots].packet.len() - 12
+        if s.outstanding + size - 16 > s.peer_window && s.head != s.next { return .None }
+        if s.head == s.next {
+            s.deadline = now + s.timeout
+            s.probe = s.peer_window == 0
+        }
+        let slot = cursor % c.slots
+        s.previous = s.ring[slot].message.stream
+        if c.features.interleaving {
+            let lane_id = if c.features.streams == 1 { 0 } else { s.previous.to_u64() }
+            s.waiting[lane_id] -= 1
+        }
+        s.ring[slot].packet.put_u32_be(16, advance(c.local.initial_tsn, cursor))
+        seal(mut s.ring[slot].packet)
+        s.outstanding += size
+        s.next += 1
+    }
+    let index = cursor % c.slots
+    if s.ring[index].attempts != 0 { s.retries += 1 }
+    s.ring[index].sent = now
+    s.ring[index].attempts += 1
+    s.ring[index].missing = 0
+    .Some(s.ring[index].packet.view_of())
+}

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.blood text eol=lf
+*.c text eol=lf
+*.md text eol=lf
+# A single space on an empty context line is required by the patch format.
+*.patch text eol=lf whitespace=-blank-at-eol
+*.txt text eol=lf

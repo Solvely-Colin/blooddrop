@@ -1,0 +1,84 @@
+namespace blooddrop
+
+test "resume requires exact prefix and full content including the unsent tail" {
+    let root = std.enc.hex_32(std.crypto.sha256(b"prefix+suffix"))
+    let prefix = std.enc.hex_32(std.crypto.sha256(b"prefix"))
+    let resume = request("resume 6 $root $prefix", 13)?
+    for i in 0..3 {
+        let scan = new_scan()
+        scan_bytes(mut scan, resume, b"pre")
+        if i == 1 { scan_bytes(mut scan, resume, b"FiX") }
+        else { scan_bytes(mut scan, resume, b"fix") }
+        if i == 2 { scan_bytes(mut scan, resume, b"+suffiX") }
+        else { scan_bytes(mut scan, resume, b"+suffix") }
+        let digest = std.enc.hex_32(scan.hash.finish())
+        assert matches_source(scan, resume, digest) == (i == 0)
+    }
+    let wrong = request("resume 6 $root $root", 13)?
+    let scan = new_scan()
+    scan_bytes(mut scan, wrong, b"prefix")
+    assert !matches_source(scan, wrong, root)
+}
+
+test "reject out of bounds or malformed checkpoints before file access" {
+    let h = std.text.repeat("a", 64)
+    assert (try request("resume 0 $h $h", 80)) is .Err(.Rejected)
+    assert (try request("resume 81 $h $h", 80)) is .Err(.Rejected)
+    assert (try request("resume -1 $h $h", 80)) is .Err(.Rejected)
+    assert (try request("resume 12 $h ${h}0", 80)) is .Err(.Rejected)
+    assert (try request("resume 12 $h x", 80)) is .Err(.Rejected)
+    assert (try request("resume 12 $h $h trailing", 80)) is .Err(.Rejected)
+    assert request("resume 4294967297 $h $h", 5000000000)?.offset == 4294967297
+    assert request("accept", 0)?.offset == 0
+}
+
+test "a scanned suffix supplies complete messages and a short final message" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/source", "prefix+suffix")?
+        let file = std.sys.Fs.open("/source", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let reader = Reader { bytes: std.bytes.Bytes.new() }
+        assert std.bytes.eq(source_bytes(mut reader, file, 0, 6, 6)?, b"prefix")
+        assert reader.bytes.len() == 6
+        assert std.bytes.eq(source_bytes(mut reader, file, 6, 7, 13)?, b"+suffix")
+        assert std.bytes.eq(source_bytes(mut reader, file, 6, 3, 13)?, b"+su")
+        assert std.bytes.eq(source_bytes(mut reader, file, 9, 3, 13)?, b"ffi")
+        assert std.bytes.eq(source_bytes(mut reader, file, 12, 1, 13)?, b"x")
+        assert reader.start == 6
+    }
+}
+
+test "read ahead starts at the resume offset and stops on a whole message" {
+    provide { std.sys.MemFs } {
+        let chunk: u64 = 16352
+        let window = READ_SIZE / chunk * chunk
+        let data = std.text.repeat("a", window)
+        std.sys.write_text("/source", "pre${data}end")?
+        let file = std.sys.Fs.open("/source", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let reader = Reader { bytes: std.bytes.Bytes.new() }
+        let end = window + 6
+        assert std.bytes.eq(source_bytes(mut reader, file, window + 3, 3, end)?, b"end")
+        assert source_bytes(mut reader, file, 3, chunk, end)?.len() == chunk
+        assert reader.start == 3
+        assert reader.bytes.len() == window
+        assert source_bytes(mut reader, file, window + 3 - chunk, chunk, end)?.len() == chunk
+        assert reader.start == 3
+        assert std.bytes.eq(source_bytes(mut reader, file, window + 3, 3, end)?, b"end")
+    }
+}
+
+test "a truncated source fails before delivering a partial read" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/source", "short")?
+        let file = std.sys.Fs.open("/source", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let reader = Reader { bytes: std.bytes.Bytes.new() }
+        let rejected = try {
+            let _ = source_bytes(mut reader, file, 0, 2, 6)?
+            false
+        } catch { Failure.File => true, _ => ? }
+        assert rejected
+        assert reader.bytes.is_empty()
+    }
+}

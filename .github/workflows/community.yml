@@ -1,0 +1,136 @@
+name: Community
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    env:
+      BLOOD_CPU: generic
+      BLOOD_CC: clang-21
+      BLOOD_BASE: e37f4ce076ad2858602d47cb2320f232ef2f3a62
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify source and compiler
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev clang-21
+          [[ "$(pkg-config --modversion openssl)" == 3.5.* ]]
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --proto '=https' -o blood.tgz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+          echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tgz' | sha256sum -c -
+          mkdir compiler
+          tar -xzf blood.tgz -C compiler
+          compiler/blood --version
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - name: Verify overlay and build Linux apps
+        run: |
+          git init -q blood
+          git -C blood fetch --depth=1 https://github.com/anomalyco/blood.git "$BLOOD_BASE"
+          git -C blood checkout -q --detach FETCH_HEAD
+          test "$(git -C blood rev-parse HEAD)" = "$BLOOD_BASE"
+          git -C blood apply --whitespace=error-all ../patches/{zip,workspace,packages}.patch
+          cp -R apps/. blood/apps/
+          cp -R pkg/. blood/pkg/
+          cd blood
+          blood load --stage-only .
+          scope=(apps/blooddrop/ apps/blooddrop-signal/ pkg/qr/ pkg/http/h1/client_provider{,_tests}.blood
+                 pkg/zip/ pkg/dtls/ pkg/ice/ pkg/stun/ pkg/webrtc/ pkg/sctp/)
+          blood test apps/bdev/skill/packages_tests.blood -k 'gen-packages matches'
+          blood test compiler/drive/packages/search_tests.blood
+          blood test "${scope[@]}"
+          blood check "${scope[@]}"
+          blood lint "${scope[@]}"
+          blood build blooddrop.community.main -o ../blooddrop-community
+          blood build blooddrop.signal.community.main -o ../blooddrop-signal
+          blood build blooddrop.inbox.main -o ../blooddrop-inbox
+          blood build blooddrop.installer.main -o ../blooddrop-installer
+      - name: Package and verify
+        run: |
+          version=$(./blooddrop-inbox --version)
+          [[ "$version" =~ ^blooddrop-inbox\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v${version#blooddrop-inbox }" ]]
+          fi
+          dir=BloodDrop-Linux-x86_64
+          mkdir "$dir" dist
+          git archive --prefix=BloodDrop-Community/ --format=zip -o dist/BloodDrop-Community-source.zip HEAD
+          ./blooddrop-community > "$dir/index.html"
+          ./blooddrop-inbox phone-page > "$dir/inbox.html"
+          ./blooddrop-installer blooddrop-inbox > install.raw.sh
+          {
+            head -n 1 install.raw.sh
+            printf '# BloodDrop Community and Blood\n'
+            awk '{print length($0) ? "# " $0 : "#"}' LICENSE
+            printf '#\n# Browser SHA-256 adapter (@noble/hashes)\n'
+            awk '{print length($0) ? "# " $0 : "#"}' notices/noble-hashes-LICENSE.txt
+            printf '#\n'
+            tail -n +2 install.raw.sh
+          } > dist/install.sh
+          bash -n dist/install.sh
+          git archive HEAD | tar -xf - -C "$dir"
+          cp blooddrop-signal blooddrop-inbox dist/install.sh "$dir/"
+          (cd "$dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > runtime.sha256
+          mv runtime.sha256 "$dir/SHA256SUMS"
+          (cd "$dir" && sha256sum -c SHA256SUMS)
+          tar --sort=name --owner=0 --group=0 --mtime="@$(git show -s --format=%ct HEAD)" -czf "dist/$dir.tar.gz" "$dir"
+          cd dist
+          sha256sum BloodDrop-Community-source.zip BloodDrop-Linux-x86_64.tar.gz install.sh > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Save manual draft inputs
+        if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: community-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 5
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: community-draft-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: community-release
+      - name: Create a new unpublished draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/tags"
+          if grep -Fxq "$GITHUB_REF_NAME" "$RUNNER_TEMP/tags"; then
+            echo "::error::An existing draft or release already owns this tag."
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "BloodDrop Community $GITHUB_REF_NAME" --generate-notes \
+            BloodDrop-Community-source.zip BloodDrop-Linux-x86_64.tar.gz install.sh SHA256SUMS

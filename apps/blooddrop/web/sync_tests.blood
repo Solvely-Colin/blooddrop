@@ -1,0 +1,12 @@
+namespace blooddrop.web
+
+test "sync bridge reserves only the missing size and preserves signed timestamps" {
+    assert sync_changed(std.u64.MAX, 0, 0, 0) == 1
+    assert sync_changed(0, -1, 0, -1) == 0
+    assert sync_changed(9007199254740991, std.i64.MIN, 9007199254740991, std.i64.MAX) == 1
+    assert sync_changed(0, 42, 4294967296, 42) == 1
+    assert sync_interval(0) == blooddrop.flow.sync_interval(.Visible)
+    assert sync_interval(1) == blooddrop.flow.sync_interval(.Hidden)
+    assert sync_interval(std.u32.MAX) == sync_interval(1)
+    assert sync_budget() == blooddrop.flow.MAX_SYNC_BYTES
+}

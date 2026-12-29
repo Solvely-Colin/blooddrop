@@ -1,0 +1,15 @@
+Package {
+    name: "blooddrop.web"
+    entry: "blooddrop.web.init"
+    caps: []
+    deps: [Dep { name: "blooddrop.flow" }, Dep { name: "zip" }]
+    ffi: Ffi { symbols: [
+        "drop_size", "drop_init", "drop_ack", "drop_allow",
+        "drop_checks_size", "drop_checks_reset", "drop_one_way",
+        "drop_recovery", "drop_recovery_ms", "drop_recovery_delay",
+        "drop_zip_crc", "drop_zip_entry", "drop_zip_end",
+        "drop_paths", "drop_queue_limit",
+        "drop_sync_changed", "drop_sync_interval", "drop_sync_budget",
+        "drop_sync_block", "drop_sync_save_wait",
+    ] }
+}

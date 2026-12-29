@@ -1,0 +1,64 @@
+namespace sctp
+
+@derive(Copy, Eq)
+pub enum State {
+    Established
+    Draining
+    ShutdownSent
+    ShutdownReceived
+    ShutdownAckSent
+    CompletePending
+    Closed
+    Aborted
+}
+
+pub fn Association.state(a: Association) -> State { a.state }
+
+/// Refuse new sends, drain queued DATA, then begin graceful shutdown.
+pub fn Association.shutdown(mut a: Association) {
+    if a.state == .Established { a.state = .Draining }
+}
+
+priv fn on_shutdown(mut a: Association, chunk: [u8], now: u64) fails { Error } {
+    if chunk.len() != 8 { fail .InvalidPacket }
+    // SHUTDOWN's cumulative ACK has the same semantics as a SACK without gaps.
+    a.control.clear()
+    a.control.push_u32_be(0)
+    a.control.push_bytes(chunk[4..8])
+    a.control.push_u32_be(a.tx.peer_window.to_u32())
+    a.control.push_u32_be(0)
+    acknowledge(mut a.tx, a.config, a.control.view_of(), now)?
+    if a.state != .ShutdownReceived && a.state != .ShutdownAckSent {
+        a.close_attempts = 0
+    }
+    a.state = .ShutdownReceived
+    a.close_due = now
+}
+
+priv fn closing_packet(mut a: Association, now: u64) -> bool fails { Error } {
+    if a.tx.queued != 0 { return false }
+    let kind: u8 = match a.state {
+        .Draining | .ShutdownSent => 7,
+        .ShutdownReceived | .ShutdownAckSent => 8,
+        .CompletePending => 14,
+        .Established | .Closed | .Aborted => return false,
+    }
+    if kind != 14 && now < a.close_due { return false }
+    if kind != 14 && a.close_attempts >= 11 { fail .TimedOut }
+    header(mut a.control, a.config.local.port, a.config.peer.port, a.config.peer.tag)
+    a.control.push(kind)
+    a.control.push(0)
+    a.control.push_u16_be(if kind == 7 { 8 } else { 4 })
+    if kind == 7 {
+        a.control.push_u32_be(advance(a.config.peer.initial_tsn, a.rx.contiguous + 0xffffffff))
+    }
+    seal(mut a.control)
+    if kind == 14 {
+        a.state = .Closed
+    } else {
+        a.state = if kind == 7 { .ShutdownSent } else { .ShutdownAckSent }
+        a.close_due = now + std.num.min(a.tx.timeout << a.close_attempts, 60000)
+        a.close_attempts += 1
+    }
+    true
+}

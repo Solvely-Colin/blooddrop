@@ -1,0 +1,27 @@
+namespace blooddrop.web
+
+test "ZIP export frames keep file bytes outside WebAssembly" {
+    let crc = zip_crc(zip_crc(0, b"1234"), b"56789")
+    assert crc == 0xcbf43926 && zip_crc(crc, b"") == crc
+    let buf: [u8; 512] = [0; 512]
+    let name = "folder/café"
+    let n = zip_entry(name, 9, crc, 0, mut buf[..]).to_u64()
+    let local = std.bytes.load_u32_le(buf, 0).to_u64()
+    assert local == 30 + name.len() && n == 4 + local + 46 + name.len()
+    let wire = Vec.new<u8>()
+    wire.push_bytes(buf[4..4 + local])
+    wire.push_bytes(b"123456789")
+    wire.push_bytes(buf[4 + local..n])
+    let end = zip_end(1, n - 4 - local, local + 9, mut buf[..])
+    assert end == 22
+    wire.push_bytes(buf[0..end.to_u64()])
+    let archive = zip.Archive.from_bytes(wire.view_of())?
+    assert std.bytes.eq(archive.bytes(name, zip.Options.default())?.view_of(), b"123456789")
+    assert zip_entry("empty", 0, 0, 0, mut buf[..]) > 0
+    assert zip_entry("big", 10000000000, 42, 4294967296, mut buf[..]) > 0
+    assert zip_end(2, 125, 10000000000, mut buf[..]) == 98
+    assert std.bytes.load_u64_le(buf, 64) == 10000000125
+    assert zip_entry("../bad", 0, 0, 0, mut buf[..]) == 0
+    assert zip_entry("x", 0, 0, 0, mut buf[0..20]) == 0
+    assert zip_end(0, 0, 0, mut buf[0..21]) == 0
+}

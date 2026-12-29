@@ -1,0 +1,41 @@
+namespace blooddrop.web
+
+test "each accepted transfer has three recoveries with one reversal apiece" {
+    for epoch in 1..4 {
+        let n = epoch.to_u32()
+        assert recovery(n, 1, 0, 1) == 2
+        assert recovery(n, 2, 0, 1) == 2
+        assert recovery(n, 3, 0, 1) == 0
+    }
+    assert recovery(4, 1, 0, 1) == 0
+    assert recovery(4, 1, 0, 0) == 0
+}
+
+test "waiting offline and reversing share the original two minute deadline" {
+    assert recovery_ms() == 120000
+    assert recovery(1, 1, 0, 0) == 1
+    assert recovery(1, 1, 119998, 1) == 2
+    assert recovery(1, 2, 119999, 0) == 1
+    assert recovery(1, 2, 119999, 1) == 2
+    assert recovery(1, 2, 120000, 1) == 0
+    assert recovery(1, 1, 120000, 0) == 0
+    assert recovery(1, 1, std.u32.MAX, 1) == 0
+}
+
+test "invalid browser recovery inputs stop before issuing a request" {
+    assert recovery(0, 1, 0, 1) == 0
+    assert recovery(1, 0, 0, 1) == 0
+    assert recovery(1, 1, 0, 2) == 0
+    assert recovery(std.u32.MAX, 1, 0, 1) == 0
+    assert recovery(1, std.u32.MAX, 0, 1) == 0
+}
+
+test "recovery requests start immediately and back off to three seconds" {
+    assert recovery_delay(0) == 0
+    assert recovery_delay(1) == 250
+    assert recovery_delay(2) == 500
+    assert recovery_delay(3) == 1000
+    assert recovery_delay(4) == 2000
+    assert recovery_delay(5) == 3000
+    assert recovery_delay(std.u32.MAX) == 3000
+}

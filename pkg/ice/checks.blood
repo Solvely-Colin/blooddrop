@@ -1,0 +1,137 @@
+namespace ice
+
+priv fn select_pair(mut a: Agent, i: u64, now: u64, id: stun.Id) {
+    a.nominating = .None
+    a.selected = .Some(i)
+    a.consent = after(now, 4000 + id.low.to_u64() % 2001)
+    for index in 0..a.pairs.len() {
+        a.pairs[index].transaction = .None
+        a.pairs[index].pending.clear()
+    }
+}
+
+// RFC 8445 §7.3.1.4. Stop retransmitting the old request but allow
+// its authenticated success on this pair until the original timeout.
+priv fn trigger_check(mut pair: Pair, request: stun.Id, now: u64) {
+    if pair.valid || pair.trigger == .Some(request) { return }
+    pair.trigger = .Some(request)
+    if pair.transaction is .Some(id) && !pair.failed {
+        let expires = pair.due
+        for i in pair.attempts..CHECK_WAITS.len() { expires = after(expires, CHECK_WAITS[i]) }
+        if expires > now {
+            // Only a paced poll can create a transaction. Reuse expired
+            // slots to bound storage by the check rate and timeout.
+            let old = Pending { id, expires }
+            let free: Option<u64> = for i in 0..pair.pending.len() {
+                if pair.pending[i].expires <= now { break .Some(i) }
+            } else { .None }
+            if free is .Some(i) { pair.pending[i] = old }
+            else { pair.pending.push(old) }
+        }
+    }
+    pair.triggered = true
+    pair.failed = false
+    pair.transaction = .None
+    pair.attempts = 0
+    pair.due = now
+}
+
+/// Handle one response on the exact local endpoint that emitted the request.
+pub fn Agent.accept(mut a: Agent, local: std.sys.SocketAddr, source: std.sys.SocketAddr,
+    bytes: [u8], now: u64) fails { Error, stun.Error } {
+    let .Some(i) = locate(a, local, source) else { fail Error.Unrelated }
+    let p = stun.decode(bytes)?
+    let pair: view Pair = a.pairs[i]
+    let check = pair.check
+    let nominated = pair.nominated
+    if p.kind != 0x101 && p.kind != 0x111 { fail Error.Unrelated }
+    if pair.transaction != .Some(p.id) {
+        if p.kind != 0x101 || check != .Ordinary { fail Error.Unrelated }
+        let waiting = for old in pair.pending {
+            if old.id == p.id && now < old.expires { break true }
+        } else { false }
+        if !waiting { fail Error.Unrelated }
+    }
+    if !p.has_fingerprint() { fail Error.InvalidCheck }
+    p.verify(a.remote.password, mut a.scratch)?
+    if a.selected is .Some(_) && a.selected(now) is .None { fail Error.Expired }
+    if p.kind == 0x111 {
+        let code = p.error_code()?
+        if code == 487 && a.selected is .None {
+            switch_role(mut a)
+            a.pairs[i].due = now
+            a.pairs[i].triggered = true
+            return
+        }
+        if check == .Nominate { a.nominating = .None }
+        if check != .Consent || code == 403 { a.pairs[i].failed = true }
+        a.pairs[i].transaction = .None
+        fail Error.InvalidCheck
+    }
+    let mapped = p.address(0x20)?
+    if mapped.family() != local.family() || mapped.port() == 0 { fail Error.InvalidCheck }
+    a.pairs[i].valid = true
+    a.pairs[i].pending.clear()
+    a.pairs[i].triggered = false
+    a.pairs[i].confirmed = now
+    a.pairs[i].transaction = .None
+    a.pairs[i].attempts = 0
+    a.pairs[i].due = now
+    if check == .Nominate || (!a.controlling && nominated && check == .Ordinary) {
+        select_pair(mut a, i, now, p.id)
+    }
+}
+
+priv fn conflict(mut a: Agent, p: stun.Packet) -> bool fails { Error } {
+    let controlling = p.attribute(0x802a)
+    let controlled = p.attribute(0x8029)
+    if controlling.is_some() == controlled.is_some() { fail .InvalidCheck }
+    let role = controlling.is_some()
+    let field = controlling ?? (controlled ?? b"")
+    if field.len() != 8 { fail .InvalidCheck }
+    if a.controlling != role { return false }
+    let peer = std.bytes.load_u64_be(field, 0)
+    if (a.tie >= peer) == a.controlling { return true }
+    switch_role(mut a)
+    false
+}
+
+/// Respond only to authenticated Binding requests. Send the borrowed reply back
+/// on the same local socket or relay. A request alone never establishes consent.
+pub fn Agent.answer(mut a: Agent, local: Candidate, source: std.sys.SocketAddr,
+    bytes: [u8], now: u64) -> [u8] from { a } fails { Error, stun.Error } {
+    let p = stun.decode(bytes)?
+    if p.kind != 1 || !p.has_fingerprint() { fail Error.Unrelated }
+    let .Some(username) = p.attribute(6) else { fail Error.InvalidCheck }
+    if !std.bytes.eq(username, a.inbound) { fail Error.Unrelated }
+    p.verify(a.local.password, mut a.scratch)?
+    let nominate = p.attribute(0x25)
+    if p.attribute(0x24) is .Some(_) {
+        let priority = p.number(0x24)?
+        if priority == 0 || priority > 0x7fffffff { fail Error.InvalidCheck }
+        if nominate is .Some(value) && (value.len() != 0 || p.attribute(0x802a) is .None) {
+            fail Error.InvalidCheck
+        }
+        if conflict(mut a, p)? {
+            a.writer.start(0x111, p.id)?
+            a.writer.add(9, b"\x00\x00\x04\x57Role Conflict")?
+            return a.writer.finish(a.local.password, true)?
+        }
+        if a.selected is .None {
+            if locate(a, local.address, source) is .None {
+                a.add(local, Candidate { address: source, kind: .PeerReflexive, priority: priority })?
+            }
+            let .Some(i) = locate(a, local.address, source) else { fail Error.Candidate }
+            trigger_check(mut a.pairs[i], p.id, now)
+            if nominate is .Some(_) && !a.controlling {
+                a.pairs[i].nominated = true
+                if a.pairs[i].valid { select_pair(mut a, i, now, p.id) }
+            }
+        }
+    } else if nominate is .Some(_) || p.attribute(0x802a) is .Some(_) || p.attribute(0x8029) is .Some(_) {
+        fail Error.InvalidCheck
+    }
+    a.writer.start(0x101, p.id)?
+    a.writer.address(0x20, source)?
+    a.writer.finish(a.local.password, true)?
+}

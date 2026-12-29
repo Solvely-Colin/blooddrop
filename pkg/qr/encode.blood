@@ -1,0 +1,97 @@
+namespace qr
+
+@derive(Copy, Eq)
+pub enum Error {
+    Empty
+    TooLong
+    NonPrintable
+}
+
+// QR Model 2 version 6 has 172 codewords. Each level below uses equal
+// length blocks, so neither data nor parity needs a short-block exception.
+@derive(Copy)
+priv struct Layout {
+    priv blocks: u64
+    priv data: u64
+    priv parity: u64
+    priv level: u32
+}
+
+priv fn layout(text: str) -> Layout fails { Error } {
+    if text.is_empty() { fail .Empty }
+    if text.len() > 134 { fail .TooLong }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 { fail .NonPrintable }
+    }
+    if text.len() <= 106 {
+        Layout { blocks: 4, data: 27, parity: 16, level: 0 }
+    } else {
+        Layout { blocks: 2, data: 68, parity: 18, level: 1 }
+    }
+}
+
+// GF(256) with the QR primitive polynomial x^8 + x^4 + x^3 + x^2 + 1.
+priv fn product(a: u8, b: u8) -> u8 {
+    let x = a.to_u16()
+    let y = b
+    let result: u16 = 0
+    while y != 0 {
+        if (y & 1) != 0 { result ^= x }
+        x <<= 1
+        if x >= 256 { x ^= 0x11d }
+        y >>= 1
+    }
+    result.to_u8()
+}
+
+// Build the Reed–Solomon generator in descending order, omitting its
+// leading coefficient of one. The roots are consecutive powers of two.
+priv fn generator(degree: u64) -> [u8; 18] {
+    let coefficients = [0u8; 18]
+    coefficients[degree - 1] = 1
+    let root: u8 = 1
+    for _ in 0..degree {
+        for j in 0..degree {
+            coefficients[j] = product(coefficients[j], root)
+            if j + 1 < degree { coefficients[j] ^= coefficients[j + 1] }
+        }
+        root = product(root, 2)
+    }
+    coefficients
+}
+
+priv fn codewords(text: str, spec: Layout) -> [u8; 172] {
+    let input = [0u8; 136]
+    defer std.mem.volatile_zero(mut input)
+    // Mode 0100, eight length bits, eight bits per byte and a four-bit
+    // terminator. Every byte straddles two consecutive codewords.
+    let length = text.len().to_u8()
+    input[0] = 0x40 | (length >> 4)
+    input[1] = (length & 15) << 4
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        input[i + 1] |= b >> 4
+        input[i + 2] = (b & 15) << 4
+    }
+    let capacity = spec.data * spec.blocks
+    let first = text.len() + 2
+    for i in first..capacity { input[i] = if (i - first) % 2 == 0 { 0xec } else { 0x11 } }
+
+    // Interleave the data columns and then the parity columns.
+    let output = [0u8; 172]
+    let divisor = generator(spec.parity)
+    for block in 0..spec.blocks {
+        let remainder = [0u8; 18]
+        for i in 0..spec.data {
+            let byte = input[block * spec.data + i]
+            output[i * spec.blocks + block] = byte
+            let lead = byte ^ remainder[0]
+            for j in 0..spec.parity {
+                let next: u8 = if j + 1 < spec.parity { remainder[j + 1] } else { 0 }
+                remainder[j] = next ^ product(lead, divisor[j])
+            }
+        }
+        for i in 0..spec.parity { output[capacity + i * spec.blocks + block] = remainder[i] }
+    }
+    output
+}

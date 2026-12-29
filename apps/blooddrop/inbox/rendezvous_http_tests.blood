@@ -1,0 +1,94 @@
+namespace blooddrop
+
+test "inbox signaling accepts HTTPS origins and only canonical explicit loopback HTTP" {
+    for value in ["https://example.test", "https://example.test:9443", "https://[::1]",
+        "http://127.0.0.1:1", "http://127.0.0.1:65535"] {
+        assert pair_origin(value)
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for value in ["", "http://localhost:8787", "http://127.0.0.2:8787", "http://127.0.0.1",
+            "http://127.0.0.1:80", "http://127.0.0.1:0", "http://127.0.0.1:0081",
+            "http://127.0.0.1:65536", "http://127.0.0.1:8787/", "http://127.0.0.1:8787@other.test",
+            "https://example.test:443", "https://example.test/path", "https://example.test?x",
+            "https://user@example.test", "https://example.test#x", "https://example.test\r\n"] {
+            assert !pair_origin(value)
+            assert !pair_ready(value)
+            assert (try pair_post(value, "opaque", false)) is .Err(.Rejected)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "inbox marker requires exact version bytes and status before pairing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let address = "https://signal.test"
+        let marker = blooddrop.rooms.INBOX_PROTOCOL
+        http.ClientStubCtrl.on_get("/inbox/protocol.txt", 200, marker)
+        assert pair_ready(address)
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1 && seen[0].url == "https://signal.test/inbox/protocol.txt"
+        assert seen[0].body.is_empty() && seen[0].headers.get("Cookie").is_none()
+        for wrong in ["$marker\n", "blooddrop.inbox.qr.v0", "<html>"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/inbox/protocol.txt", 200, wrong)
+            assert !pair_ready(address)
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/inbox/protocol.txt", 302, marker)
+        assert !pair_ready(address)
+        assert http.ClientStubCtrl.request_count() == 5 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "inbox pairing posts the envelope once with explicit origins and bounded waits" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let address = "https://signal.test:8443"
+        http.ClientStubCtrl.on_post("/api/pair", 200, "ok")
+        let reply = pair_post(address, "opaque", false)?
+        assert reply.status == 200 && reply.body == "ok"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/pair", 204, "")
+        let waiting = pair_post(address, "opaque", true)?
+        assert waiting.status == 204 && waiting.body.is_empty()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        for req in sent {
+            assert req.method == .Post && req.url == "https://signal.test:8443/api/pair"
+            assert req.headers.get("Origin") == .Some(address.clone())
+            assert req.headers.get("Content-Type") == .Some("application/octet-stream")
+            assert req.headers.get("Cookie").is_none() && req.headers.get("Authorization").is_none()
+            assert req.body == http.ClientBody.Bytes { data: std.bytes.of_str("opaque") }
+            assert req.max_response_bytes == blooddrop.rooms.MAX_REQUEST
+        }
+        assert sent[0].headers.get("Prefer").is_none() && sent[0].timeout.total_ms == 6000
+        assert sent[1].headers.get("Prefer") == .Some("wait=20") && sent[1].timeout.total_ms == 24000
+    }
+}
+
+test "inbox signaling fails closed on redirects and malformed replies and preserves retry semantics" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let address = "http://127.0.0.1:8787"
+        let full = std.text.repeat("a", blooddrop.rooms.MAX_REQUEST)
+        assert (try pair_post(address, "$full!", false)) is .Err(.Rejected)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/api/pair", 409, full)
+        let reply = pair_post(address, full, false)?
+        assert reply.status == 409 && reply.body == full
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/pair", 200, "$full!")
+        assert (try pair_post(address, "opaque", false)) is .Err(.Rejected)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_bytes(.Post, .Any, 200, [255])
+        assert (try pair_post(address, "opaque", false)) is .Err(.Rejected)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/pair", 307, "")
+        assert (try pair_post(address, "opaque", false)) is .Err(.Rejected)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Tls { kind: .UnknownCa, detail: "" })
+        assert (try pair_post(address, "opaque", false)) is .Err(.Rejected)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "" })
+        assert (try pair_post(address, "opaque", false)) is .Err(.Timeout)
+        assert http.ClientStubCtrl.request_count() == 6 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}

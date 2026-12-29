@@ -1,0 +1,44 @@
+namespace sctp
+
+test "Pion SCTP v1.12.1 DATA and SACK with CRC32C and padding" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.send(53, b"drop!")?
+    let data = packet(mut a, 0)?
+    assert std.bytes.eq(data.view_of(), b"\x13\x88\x13\x89\x12\x34\x56\x78\x16\x3a\x8c\x90\x00\x03\x00\x15\xff\xff\xff\xfe\x00\x00\x00\x00\x00\x00\x00\x35drop!\x00\x00\x00")
+    b.receive(data.view_of(), 1)?
+    let out = Vec.new<u8>()
+    assert b.read(mut out)? == .Some(53)
+    assert std.bytes.eq(out.view_of(), b"drop!")
+    let ack = packet(mut b, 1)?
+    assert std.bytes.eq(ack.view_of(), b"\x13\x89\x13\x88\x11\x22\x33\x44\xdd\x97\x63\x47\x03\x00\x00\x10\xff\xff\xff\xfe\x00\x00\x92\x80\x00\x00\x00\x00")
+}
+
+test "active opening retries, validates cookie and accepts bundled DATA" {
+    let c = config(true)
+    let client = Connect.new(c.local, c.peer.port, c.mtu, c.slots, false)?
+    let .Some(init) = client.poll(0)? else { assert false; return }
+    assert init.len() == 32 && init[12] == 1
+    assert client.poll(999)? is .None
+    assert client.poll(1000)? is .Some(_)
+    assert client.deadline() == .Some(3000)
+    let reply = Vec.new<u8>()
+    header(mut reply, c.peer.port, c.local.port, c.local.tag)
+    reply.push_bytes(b"\x02\x00\x00\x1b\x12\x34\x56\x78\x00\x00\x92\x80\x00\x01\x00\x01\x00\x00\x00\x46\x00\x07\x00\x07abc")
+    seal(mut reply)
+    assert client.receive(reply.view_of(), 1001)? is .None
+    let .Some(echo) = client.poll(1001)? else { assert false; return }
+    assert std.bytes.eq(echo[12..20], b"\x0a\x00\x00\x07abc\x00")
+    let peer = Association.established(config(false))?
+    peer.send(53, b"hi")?
+    let data = packet(mut peer, 1002)?
+    header(mut reply, c.peer.port, c.local.port, c.local.tag)
+    reply.push_bytes(b"\x0b\x00\x00\x04")
+    reply.push_bytes(data.slice(12, data.len()))
+    seal(mut reply)
+    let .Some(a) = client.receive(reply.view_of(), 1002)? else { assert false; return }
+    assert client.deadline() is .None
+    let out = Vec.new<u8>()
+    assert a.read(mut out)? == .Some(53)
+    assert std.bytes.eq(out.view_of(), b"hi")
+}

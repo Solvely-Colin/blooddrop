@@ -1,0 +1,62 @@
+namespace blooddrop
+
+test "the timeout stage follows the authenticated route and encrypted handshake" {
+    assert handshake_stage(false, .Handshaking) == "ICE"
+    assert handshake_stage(true, .Handshaking) == "DTLS"
+    assert handshake_stage(true, .Connected) == "SCTP"
+}
+
+test "private, same-host and internet reach are separate" {
+    let local = std.sys.SocketAddr.parse("192.168.1.20:5000")?
+    let neighbor = std.sys.SocketAddr.parse("192.168.1.21:6000")?
+    let public = std.sys.SocketAddr.parse("1.1.1.1:6000")?
+    assert admit(.Local, local, local.with_port(7000))
+    assert !admit(.Local, local, neighbor) && !admit(.Local, local, public)
+    assert admit(.Lan, local, neighbor) && !admit(.Lan, local, public)
+    assert admit(.Internet, local, neighbor) && admit(.Internet, local, public)
+    assert !admit(.Internet, local, public.with_port(0))
+    let special: Vec<str> = ["0.0.0.0", "127.0.0.1", "169.254.169.254", "100.64.0.1",
+        "100.127.255.255", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255"]
+    for text in special {
+        assert !public_ip(std.sys.Ipv4Addr.parse(text)?)
+    }
+}
+
+test "a public mapping serializes as srflx without exposing its private base in raddr" {
+    let mapped = std.sys.SocketAddr.parse("1.1.1.1:56123")?
+    let c = reflexive(mapped)
+    let text = c.text()?
+    assert text.contains("typ srflx raddr 0.0.0.0 rport 0")
+    let parsed = webrtc.sdp.Candidate.parse(text)?
+    assert parsed.kind == .ServerReflexive && parsed.endpoint(.None)?.address == mapped
+}
+
+test "internet checks use the base socket and skip relay, reserved and service endpoints" {
+    let a = ice.Agent.new(
+        ice.Credentials { fragment: "left", password: "abcdefghijklmnopqrstuvwxy" },
+        ice.Credentials { fragment: "right", password: "ABCDEFGHIJKLMNOPQRSTUVWXYZ" }, false, 7)?
+    let host = ice.Candidate.new(std.sys.SocketAddr.parse("192.168.1.20:5000")?, .Host, 65535)
+    let candidates: Vec<webrtc.sdp.Candidate> = [
+        webrtc.sdp.Candidate.parse("1 1 UDP 100 1.1.1.1 5555 typ relay")?,
+        webrtc.sdp.Candidate.parse("2 1 UDP 101 192.168.1.1 6550 typ host")?,
+        webrtc.sdp.Candidate.parse("3 1 UDP 102 1.1.1.1 53 typ host")?,
+        webrtc.sdp.Candidate.parse("4 1 UDP 103 1.1.1.1 52001 typ srflx raddr 0.0.0.0 rport 0")?,
+    ]
+    seed_checks(mut a, host, candidates)?
+    let .Some(probe) = a.poll(0, stun.Id { high: 0, low: 11 })? else { assert false; return }
+    assert probe.route.direct() && probe.route.local == host
+    assert probe.route.remote.address.port() == 52001 && probe.route.remote.kind == .ServerReflexive
+    assert a.poll(100, stun.Id { high: 0, low: 12 })? is .None
+}
+
+test "a signaled relay is rejected before any ICE checks" {
+    let description = webrtc.sdp.Description {
+        session: 42, mid: "0", setup: .ActPass,
+        fingerprint: dtls.Fingerprint { bytes: [3; 32] },
+        credentials: ice.Credentials { fragment: "test", password: "abcdefghijklmnopqrstuvwxy" },
+        candidates: [webrtc.sdp.Candidate.parse("a 1 UDP 100 1.1.1.1 45001 typ host")?],
+    }
+    require_direct(description)?
+    description.candidates.push(webrtc.sdp.Candidate.parse("b 1 UDP 98 1.1.1.1 45003 typ relay")?)
+    assert (try require_direct(description)) is .Err(.Unsupported)
+}

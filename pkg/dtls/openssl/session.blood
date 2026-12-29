@@ -1,0 +1,148 @@
+namespace dtls.openssl
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle {
+    priv raw: u64
+}
+
+/// Native provider. Uses the operating system clock and entropy through OpenSSL.
+pub extern service Sys {
+    priv fn create(mtu: u32, mut fingerprint: [u8]) -> Option<Handle> = "blood_dtls_new"
+    priv fn destroy(handle: Handle) = "blood_dtls_free"
+    priv fn start(handle: Handle, client: u32, pin: [u8]) -> i32 = "blood_dtls_start"
+    priv fn feed(handle: Handle, packet: [u8]) -> i32 = "blood_dtls_feed"
+    priv fn take(handle: Handle, mut out: [u8]) -> i32 = "blood_dtls_take"
+    priv fn write(handle: Handle, bytes: [u8]) -> i32 = "blood_dtls_write"
+    priv fn read(handle: Handle, mut out: [u8]) -> i32 = "blood_dtls_read"
+    priv fn timeout(handle: Handle) -> i64 = "blood_dtls_timeout"
+    priv fn tick(handle: Handle) -> i32 = "blood_dtls_tick"
+    priv fn shutdown(handle: Handle) -> i32 = "blood_dtls_shutdown"
+    priv fn limit(handle: Handle) -> u32 = "blood_dtls_limit"
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidState
+    InvalidSize
+    DrainFirst
+    Native
+    Protocol
+}
+
+pub linear struct Session {
+    priv handle: Handle
+    priv local: dtls.Fingerprint
+    priv state: dtls.State
+    priv output: Vec<u8>
+    priv plain: Vec<u8>
+    priv limit: u64
+}
+
+/// The MTU is the maximum UDP payload, including DTLS overhead.
+pub fn Session.new(mtu: u64) -> Session needs { Sys } fails { Error } {
+    if mtu < 1200 || mtu > 16384 { fail .InvalidSize }
+    let bytes: [u8; 32] = [0; 32]
+    let .Some(handle) = Sys.create(mtu.to_u32(), mut bytes[0..32]) else { fail .Native }
+    Session {
+        handle: handle, local: dtls.Fingerprint { bytes: bytes }, state: .New,
+        output: Vec.filled<u8>(mtu, 0), plain: Vec.filled<u8>(16384, 0), limit: 0,
+    }
+}
+
+pub fn Session.close(move s: Session) needs { Sys } {
+    let Session { handle, plain, .. } = move s
+    plain.zeroize()
+    Sys.destroy(handle)
+}
+
+pub fn Session.fingerprint(s: Session) -> dtls.Fingerprint { s.local }
+pub fn Session.state(s: Session) -> dtls.State { s.state }
+
+/// The maximum application datagram after cipher negotiation. Zero before verification.
+pub fn Session.payload_limit(s: Session) -> u64 {
+    if s.state == .Connected { s.limit } else { 0 }
+}
+
+priv fn status(mut s: Session, code: i32) fails { Error } {
+    if code == -3 { fail .DrainFirst }
+    if code == -2 {
+        s.state = .Closing
+        return
+    }
+    if code < 0 {
+        s.state = .Failed
+        fail .Protocol
+    }
+}
+
+priv fn progress(mut s: Session, code: i32) needs { Sys } fails { Error } {
+    status(mut s, code)?
+    if code == 1 && s.state == .Handshaking {
+        s.limit = Sys.limit(s.handle).to_u64()
+        if s.limit == 0 {
+            s.state = .Failed
+            fail .Protocol
+        }
+        s.state = .Connected
+    }
+}
+
+/// The remote pin must come from authenticated signaling, never from the handshake itself.
+pub fn Session.start(mut s: Session, role: dtls.Role, peer: dtls.Fingerprint) needs { Sys } fails { Error } {
+    if s.state != .New { fail .InvalidState }
+    s.state = .Handshaking
+    let rc = Sys.start(s.handle, if role == .Client { 1 } else { 0 }, peer.bytes)
+    progress(mut s, rc)?
+}
+
+pub fn Session.receive(mut s: Session, packet: [u8]) needs { Sys } fails { Error } {
+    if s.state != .Connected && s.state != .Handshaking && s.state != .Closing { fail .InvalidState }
+    if packet.len() == 0 || packet.len() > 18432 { fail .InvalidSize }
+    let rc = Sys.feed(s.handle, packet)
+    progress(mut s, rc)?
+}
+
+/// Drain outgoing UDP payloads until None. Send each slice as one datagram.
+pub fn Session.poll(mut s: Session) -> Option<[u8]> from { s } needs { Sys } fails { Error } {
+    if s.state == .Failed { fail .InvalidState }
+    let cap = s.output.len()
+    let n = Sys.take(s.handle, mut s.output.slice_mut(0, cap))
+    status(mut s, n)?
+    if n <= 0 { return .None }
+    .Some(s.output.view_of()[0..n.to_u64()])
+}
+
+pub fn Session.send(mut s: Session, message: [u8]) needs { Sys } fails { Error } {
+    if s.state != .Connected { fail .InvalidState }
+    if message.len() == 0 || message.len() > s.limit { fail .InvalidSize }
+    let rc = Sys.write(s.handle, message)
+    status(mut s, rc)?
+}
+
+/// Drain all received records before feeding another UDP packet.
+pub fn Session.read(mut s: Session) -> Option<[u8]> from { s } needs { Sys } fails { Error } {
+    if s.state != .Connected && s.state != .Closing { fail .InvalidState }
+    let n = Sys.read(s.handle, mut s.plain.slice_mut(0, 16384))
+    status(mut s, n)?
+    if n <= 0 { return .None }
+    .Some(s.plain.view_of()[0..n.to_u64()])
+}
+
+pub fn Session.timeout_ms(mut s: Session) -> Option<u64> needs { Sys } {
+    let ms = Sys.timeout(s.handle)
+    if ms < 0 { .None } else { .Some(ms.to_u64()) }
+}
+
+pub fn Session.tick(mut s: Session) needs { Sys } fails { Error } {
+    if s.state != .Handshaking && s.state != .Connected { fail .InvalidState }
+    let rc = Sys.tick(s.handle)
+    status(mut s, rc)?
+}
+
+pub fn Session.shutdown(mut s: Session) needs { Sys } fails { Error } {
+    if s.state != .Connected && s.state != .Closing { fail .InvalidState }
+    let rc = Sys.shutdown(s.handle)
+    status(mut s, rc)?
+    s.state = if rc == 1 { .Closed } else { .Closing }
+}

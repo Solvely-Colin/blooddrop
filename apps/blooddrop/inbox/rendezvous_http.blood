@@ -1,0 +1,66 @@
+namespace blooddrop
+
+priv struct PairResponse {
+    priv status: u16
+    priv body: str
+}
+
+priv fn pair_origin(origin: str) -> bool {
+    if origin.len() > 320 { return false }
+    if blooddrop.signal.valid_origin(origin) { return true }
+    if !origin.starts_with("http://127.0.0.1:") { return false }
+    let .Ok(url) = try std.url.parse(origin) else { return false }
+    url.origin() == origin && url.port.is_some() && url.port != .Some(0)
+}
+
+priv fn pair_timeout(wait: bool) -> http.ClientTimeout {
+    let limit = if wait { 24000u64 } else { 6000u64 }
+    http.ClientTimeout { connect_ms: 3000, headers_ms: limit, total_ms: limit, idle_ms: 3000 }
+}
+
+// The root supplies a single-hop client without redirect, cookie or retry
+// middleware. Never forward the transport's detailed errors to the operator.
+priv fn pair_ready(origin: str) -> bool needs { http.Client } {
+    if !pair_origin(origin) { return false }
+    let expected = blooddrop.rooms.INBOX_PROTOCOL
+    let req = http.ClientRequest.get("$origin/inbox/protocol.txt")
+        .with_timeout(pair_timeout(false))
+        .with_max_response_bytes(expected.len())
+    let .Ok(response) = try http.Client.execute(req) else { return false }
+    response.status == 200 && std.bytes.eq(response.bytes(), expected)
+}
+
+priv fn pair_failure(error: http.ClientError) -> Failure {
+    if error is .Request { kind, .. } {
+        match kind {
+            .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } => return .Timeout,
+            _ => (),
+        }
+    }
+    .Rejected
+}
+
+priv fn pair_post(origin: str, body: str, wait: bool) -> PairResponse needs { http.Client } fails { Failure } {
+    if !pair_origin(origin) || body.is_empty() || body.len() > blooddrop.rooms.MAX_REQUEST { fail .Rejected }
+    let req = try {
+        let post = http.ClientRequest.post("$origin/api/pair")
+            .with_header("Origin", origin)?
+            .with_header("Content-Type", "application/octet-stream")?
+            .with_bytes_body(std.bytes.of_str(body))
+            .with_max_response_bytes(blooddrop.rooms.MAX_REQUEST)
+            .with_timeout(pair_timeout(wait))
+        if wait { post.with_header("Prefer", "wait=20")? } else { move post }
+    } catch {
+        _ => fail Failure.Rejected,
+    }
+    let response = try { http.Client.execute(req)? } catch {
+        error => fail pair_failure(error),
+    }
+    let status = response.status
+    if status < 200 || status > 599 || (status >= 300 && status < 400) ||
+        response.body.len() > blooddrop.rooms.MAX_REQUEST {
+        fail .Rejected
+    }
+    let text = response.text() ?? fail Failure.Rejected
+    PairResponse { status, body: move text }
+}

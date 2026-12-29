@@ -1,0 +1,123 @@
+namespace blooddrop
+
+test "device IDs and both inbox transcripts match browser Web Crypto" {
+    // Synthetic vectors from SubtleCrypto with TextEncoder, including CRLF
+    // and non-ASCII SDP. These are fixtures, never enrollment secrets.
+    let secret = std.text.repeat("0123456789abcdef", 4)
+    let challenge = std.text.repeat("a1", 32)
+    let offer = "v=0\r\ns=BloodDrop file inbox\r\n"
+    let answer = "v=0\r\ns=Чай\r\n"
+    let proof = offer_mac(secret, challenge, offer)
+    let hello = DeviceOffer { device: device_id(secret), challenge: challenge.clone(), proof: proof.clone(), offer: offer.clone() }
+    let reply = answer_mac(secret, hello, answer)
+    assert device_id(secret) == "a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e"
+    assert proof == "576d77a0d46a81fa5680589e7b7f895a53083a764094f2e26d2acbe1ee893041"
+    assert reply == "e6038b7e23e57aa8977fb3abfb3ccfb59207661ffc4333187d5e8c6a85b3e026"
+    assert proof != offer_mac(secret, device_id(secret), offer)
+    assert proof != offer_mac(secret, challenge, offer.replace("\r\n", "\n"))
+    hello.proof = device_id(secret)
+    assert reply != answer_mac(secret, hello, answer)
+}
+
+test "inbox device labels are single lowercase leaves" {
+    assert device_label("phone-9")
+    assert device_label(std.text.repeat("x", 32))
+    for bad in ["", ".", "../keys", "a/b", "a\\b", "new.key", "Phone", "a b", "x\ny", "é"] {
+        assert !device_label(bad)
+    }
+    assert !device_label(std.text.repeat("x", 33))
+}
+
+test "enrollment is exclusive and revocation affects only the selected device" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("inbox")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let invalid: Option<str> = try trust_add(root, "../invalid")
+        assert invalid.is_none()
+        let phone = trust_add(root, "phone")?
+        let camera = trust_add(root, "camera-2")?
+        let again: Option<str> = try trust_add(root, "phone")
+        assert again.is_none()
+        assert digest_text(phone)
+        assert digest_text(camera)
+        assert device_id(phone) != device_id(camera)
+        assert (std.sys.Fs.stat(std.path.join(root, "phone.key"))?.mode & 0o7777) == 0o600
+        assert trust_list(root)? == ["camera-2", "phone"]
+        assert trusted_device(root, device_id(phone)) == .Some(phone.clone())
+        assert trusted_device(root, phone).is_none()
+        trust_revoke(root, "phone")?
+        assert trusted_device(root, device_id(phone)).is_none()
+        assert trusted_device(root, device_id(camera)) == .Some(camera.clone())
+        assert trust_list(root)? == ["camera-2"]
+        let replacement = trust_add(root, "phone")?
+        assert trusted_device(root, device_id(phone)).is_none()
+        assert trusted_device(root, device_id(replacement)).is_some()
+    }
+}
+
+test "inbox keys reject linked, incomplete and exposed files" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("inbox")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let path = std.path.join(root, "photo.key")
+        let source = std.path.join(root, "original")
+        let key = trust_add(root, "photo")?
+        let id = device_id(key)
+        std.os.link_bytes(path, source)?
+        assert trusted_device(root, id).is_none()
+        trust_revoke(root, "photo")?
+        std.os.symlink(source, path)?
+        assert trusted_device(root, id).is_none()
+        let again: Option<str> = try trust_add(root, "photo")
+        assert again.is_none()
+        assert std.sys.Fs.read_text(source)? == key
+        std.os.unlink(path)?
+        std.sys.Fs.rename(source, path)?
+        assert trusted_device(root, id).is_some()
+        let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o644)?
+        assert trusted_device(root, id).is_none()
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        std.sys.write_text(path, "short")?
+        assert trusted_device(root, id).is_none()
+        let bad = std.text.repeat("X", 64)
+        std.sys.write_text(path, bad)?
+        assert trusted_device(root, device_id(bad)).is_none()
+    }
+}
+
+test "the inbox state directory must be owner-only for every device operation" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("inbox")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "state")
+        let alias = std.path.join(tmp.path(), "alias")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let id = device_id(trust_add(root, "camera")?)
+        std.os.symlink(root, alias)?
+        assert trusted_device(alias, id).is_none()
+        let linked: Option<str> = try trust_add(alias, "phone")
+        assert linked.is_none()
+        let dir = directory(root, 0)?
+        defer dir.close_quiet()
+        for mode in [0o755u32, 0o750, 0o770, 0o701] {
+            std.os.fchmod(dir.raw_fd(), mode)?
+            assert trusted_device(root, id).is_none()
+            let visible: Option<Vec<str>> = try trust_list(root)
+            assert visible.is_none()
+            let exposed: Option<str> = try trust_add(root, "phone")
+            assert exposed.is_none()
+            let removed: Option<()> = try trust_revoke(root, "camera")
+            assert removed.is_none()
+        }
+        std.os.fchmod(dir.raw_fd(), 0o700)?
+        assert trust_list(root)? == ["camera"]
+        assert trusted_device(root, id).is_some()
+    }
+}

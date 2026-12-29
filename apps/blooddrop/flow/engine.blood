@@ -1,0 +1,93 @@
+namespace blooddrop.flow
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidAck
+}
+
+/// Application credit is separate from SCTP's congestion window. Both must
+/// have space before reading another chunk. All counts are absolute bytes.
+@derive(Copy)
+@repr(C)
+pub struct Engine {
+    priv chunk: u64
+    priv queued: u64 = 2
+    priv credit: u64 = 1048576
+    priv confirmed: u64
+    priv retries: u64
+    priv clean: u64 = 0
+    priv paused: bool = false
+}
+
+pub fn Engine.new(limit: u64, interleaved: bool, offset: u64, retries: u64) -> Engine {
+    let payload: u64 = if interleaved { 1168 } else { 1172 }
+    let maximum = std.num.min(limit, 16384)
+    // Keep two messages available for delayed ACKs. Classic DATA fits 16 KiB
+    // into 14 packets. I-DATA would otherwise leave a 32-byte fifteenth packet.
+    let chunk = std.num.min(14 * payload, maximum)
+    Engine { chunk: chunk, confirmed: offset, retries: retries }
+}
+
+pub fn Engine.feedback(mut e: Engine, received: u64, sent: u64, retries: u64) fails { Error } {
+    if received < e.confirmed || received > sent { fail .InvalidAck }
+    if received == e.confirmed { return }
+    let delta = received - e.confirmed
+    let pending = sent - received
+    e.confirmed = received
+    if retries > e.retries {
+        e.queued = std.num.max(1, e.queued / 2)
+        e.credit = std.num.max(524288, e.credit / 2)
+        e.clean = 0
+    } else if pending >= e.credit * 3 / 4 {
+        e.credit = std.num.max(524288, e.credit / 2)
+        e.clean = 0
+    } else {
+        // Refill one slot per clean receiver batch. Increase storage credit
+        // more slowly so a burst of small ACKs cannot inflate either budget.
+        let prior = e.clean / 262144
+        e.clean += delta
+        if e.clean / 262144 > prior { e.queued = std.num.min(4, e.queued + 1) }
+        if e.clean >= 1048576 {
+            if pending < e.credit / 2 { e.credit = std.num.min(2097152, e.credit + 262144) }
+            e.clean = 0
+        }
+    }
+    e.retries = retries
+}
+
+priv fn admit(e: Engine, sent: u64, size: u64, buffered: u64, limit: u64) -> u64 {
+    if e.paused || sent >= size || sent < e.confirmed { return 0 }
+    let n = std.num.min(e.chunk, size - sent)
+    if n > limit || buffered > limit - n || sent - e.confirmed > e.credit - n { return 0 }
+    n
+}
+
+/// The browser handles SCTP congestion control internally. Batch more
+/// messages per wakeup while still charging every byte against receiver credit.
+pub fn Engine.browser_allowance(e: Engine, sent: u64, size: u64, buffered: u64) -> u64 {
+    admit(e, sent, size, buffered, 4 * e.queued * e.chunk)
+}
+
+/// Keep up to four aligned messages in flight locally. Loss cuts back
+/// immediately, without waiting for a full receiver checkpoint.
+pub fn Engine.allowance(mut e: Engine, sent: u64, size: u64, buffered: u64,
+    available: u64, congestion: u64, retries: u64) -> u64 {
+    if e.paused || sent >= size || sent < e.confirmed { return 0 }
+    if retries > e.retries {
+        e.queued = 1
+        e.clean = 0
+    }
+    // SCTP alone controls bytes on the wire. Stage one more complete message
+    // when the remaining congestion window is smaller than a file chunk.
+    let cap = std.num.max(2, e.queued) * e.chunk
+    let staged = std.num.min(cap, congestion) + e.chunk
+    let limit = std.num.min(cap, std.num.max(2 * e.chunk, staged))
+    if available < std.num.min(e.chunk, size - sent) { return 0 }
+    admit(e, sent, size, buffered, limit)
+}
+
+
+pub fn Engine.confirmed(e: Engine) -> u64 { e.confirmed }
+pub fn Engine.burst(e: Engine) -> u64 { if e.queued == 1 { 2 } else { 4 } }
+pub fn Engine.set_paused(mut e: Engine, paused: bool) { e.paused = paused }
+pub fn Engine.is_paused(e: Engine) -> bool { e.paused }

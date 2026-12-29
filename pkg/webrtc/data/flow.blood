@@ -1,0 +1,68 @@
+namespace webrtc.data
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Text
+    Binary
+}
+
+/// Borrowed until the transport accepts or rejects this message.
+@derive(Copy)
+pub struct Delivery {
+    pub ppid: u32
+    pub ordered: bool
+    pub reliability: webrtc.dcep.Reliability
+    pub payload: [u8]
+}
+
+pub fn Channel.buffered(c: Channel) -> u64 { c.buffered }
+
+/// Largest payload that can be reserved now, bounded by the peer and queue limits.
+pub fn Channel.available(c: Channel) -> u64 {
+    if c.state != .Connecting && c.state != .Open { return 0 }
+    if c.buffered >= c.window { return 0 }
+    std.num.min(c.limits.send, c.window - c.buffered)
+}
+
+/// Resize the local send queue without dropping outstanding bytes.
+/// Returns true when a full-sized send becomes possible.
+pub fn Channel.set_window(mut c: Channel, bytes: u64) -> bool fails { Error } {
+    if bytes < c.limits.send || bytes > c.limits.capacity { fail .InvalidLimits }
+    let before = c.available()
+    c.window = bytes
+    before < c.limits.send && c.available() == c.limits.send
+}
+
+/// Reserve wire payload bytes. Release the same count after drain or submission failure.
+pub fn Channel.reserve(mut c: Channel, kind: Kind, bytes: [u8]) -> Delivery from { bytes } fails { Error } {
+    if c.state != .Connecting && c.state != .Open { fail .InvalidState }
+    if bytes.len() > c.limits.send { fail .TooLarge }
+    let size = std.num.max(1, bytes.len())
+    if size > c.available() { fail .WouldBlock }
+    let empty = bytes.len() == 0
+    let ppid: u32 = match kind {
+        .Binary => if empty { 57 } else { 53 },
+        .Text => {
+            std.bytes.validate_utf8(bytes) catch { std.Malformed => fail .InvalidText }
+            if empty { 56 } else { 51 }
+        },
+    }
+    let .Some(options) = c.options() else { fail .InvalidState }
+    let ordered = options.ordered
+    let reliability = options.reliability
+    c.buffered += size
+    Delivery {
+        ppid: ppid,
+        ordered: ordered || c.state == .Connecting,
+        reliability: reliability,
+        payload: if empty { b"\x00" } else { bytes },
+    }
+}
+
+/// Returns true only on crossing back to room for a full-sized send.
+pub fn Channel.release(mut c: Channel, bytes: u64) -> bool fails { Error } {
+    if bytes > c.buffered { fail .InvalidRelease }
+    let before = c.available()
+    c.buffered -= bytes
+    before < c.limits.send && c.available() == c.limits.send
+}

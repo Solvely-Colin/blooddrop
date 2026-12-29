@@ -1,0 +1,5 @@
+Package {
+    name: "webrtc.sdp"
+    caps: []
+    deps: [Dep { name: "ice" }, Dep { name: "dtls" }]
+}

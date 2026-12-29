@@ -1,0 +1,91 @@
+namespace webrtc.dcep
+
+@derive(Copy, Eq)
+pub enum Reliability {
+    Reliable
+    MaxRetransmits(u32)
+    LifetimeMillis(u32)
+}
+
+@derive(Eq)
+pub struct Open {
+    pub ordered: bool
+    pub reliability: Reliability
+    pub priority: u16
+    pub label: str
+    pub protocol: str
+}
+
+@derive(Eq)
+pub enum Message {
+    Open(Open)
+    Ack
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidLength
+    UnknownMessage
+    UnknownChannel
+    InvalidText
+}
+
+/// One complete SCTP user message with PPID 50. The caller owns stream selection and state.
+pub fn decode(bytes: [u8]) -> Message fails { Error } {
+    if bytes.len() == 0 { fail .InvalidLength }
+    if bytes[0] == 2 {
+        // Pion v1.6.4 pads its ACK with three zero bytes.
+        if bytes.len() == 1 || (bytes.len() == 4 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0) {
+            return .Ack
+        }
+        fail .InvalidLength
+    }
+    if bytes[0] != 3 { fail .UnknownMessage }
+    if bytes.len() < 12 { fail .InvalidLength }
+    let split = 12 + std.bytes.load_u16_be(bytes, 8).to_u64()
+    if split + std.bytes.load_u16_be(bytes, 10).to_u64() != bytes.len() { fail .InvalidLength }
+    let parameter = std.bytes.load_u32_be(bytes, 4)
+    let reliability: Reliability = match bytes[1] & 0x7f {
+        0 => .Reliable,
+        1 => .MaxRetransmits(parameter),
+        2 => .LifetimeMillis(parameter),
+        _ => fail .UnknownChannel,
+    }
+    let label = std.text.from_utf8_slice(bytes[12..split]) catch { std.Malformed => fail .InvalidText }
+    let protocol = std.text.from_utf8_slice(bytes[split..bytes.len()]) catch { std.Malformed => fail .InvalidText }
+    .Open(Open {
+        ordered: bytes[1] < 0x80,
+        reliability: reliability,
+        priority: std.bytes.load_u16_be(bytes, 2),
+        label: label,
+        protocol: protocol,
+    })
+}
+
+/// RFC 8832 section 5. Each string can occupy at most 65535 UTF-8 bytes.
+pub fn encode(message: Message) -> Vec<u8> fails { Error } {
+    let .Open(channel) = message else { return [2] }
+    if channel.label.len() > 65535 || channel.protocol.len() > 65535 { fail .InvalidLength }
+    let kind: u8 = if channel.ordered { 0 } else { 0x80 }
+    let parameter: u32 = match channel.reliability {
+        .Reliable => 0,
+        .MaxRetransmits(count) => {
+            kind += 1
+            count
+        },
+        .LifetimeMillis(ms) => {
+            kind += 2
+            ms
+        },
+    }
+    let out = Vec.with_capacity<u8>(12 + channel.label.len() + channel.protocol.len())
+    out.push(3)
+    out.push(kind)
+    out.push_u16_be(channel.priority)
+    out.push_u32_be(parameter)
+    out.push_u16_be(channel.label.len().to_u16())
+    out.push_u16_be(channel.protocol.len().to_u16())
+    out.push_str(channel.label)
+    out.push_str(channel.protocol)
+    out
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "webrtc.data"
+    caps: []
+    deps: [Dep { name: "webrtc.dcep" }]
+}

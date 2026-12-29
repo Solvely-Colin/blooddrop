@@ -1,0 +1,127 @@
+namespace blooddrop.signal
+
+test "the standalone entry reports its page and inbox modes with the optional HTTPS origin" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        assert blooddrop.signal.community.main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "$SERVE_USAGE\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("/index.html")
+        std.sys.Env.Test.push_arg("8787")
+        std.sys.Env.Test.push_arg("--trusted-origin")
+        std.sys.Env.Test.push_arg("http://example.test")
+        assert blooddrop.signal.community.main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("exact HTTPS origin")
+    }
+}
+
+test "the standalone server rejects malformed local arguments and incomplete pages" {
+    assert server_port(["index.html"]) == .Some(8787)
+    assert server_port(["index.html", "8080"]) == .Some(8080)
+    assert server_port(["index.html", "0"]) is .None
+    assert server_port(["index.html", "65536"]) is .None
+    assert server_port(["index.html", "80", "--trusted-origin"]) is .None
+    assert server_port(["index.html", "80", "--unknown", "https://example.test"]) is .None
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        std.sys.Env.Test.push_arg("/index.html")
+        std.sys.write_text("/index.html", "<script>run()</script>")?
+        assert blooddrop.signal.community.main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("one script and one style")
+    }
+}
+
+test "the standalone host serves only the pinned root page and the pairing route" {
+    provide { std.sys.Host } {
+        let page = "<style>body{}</style><script>run()</script>"
+        let .Some(policy) = page_policy(page) else { assert false; return }
+        let table = std.sync.Shared.new_mutex(Table { entries: std.SecureMap.new<str, Entry>()? })
+        defer std.sync.Shared.release_mutex(move table)
+        let host = "127.0.0.1:8787"
+        let proxy = "device.example.test"
+        provide { Server(table.share(), host.clone(), .Some("https://$proxy"), .Page, page.clone(), policy.clone()) } {
+            let root = http.call_req(http.TestReq.get("/").host(host))
+            assert root.status == 200 && root.body_text()? == page
+            assert root.header("content-security-policy") == .Some(policy[..])
+            assert http.call_req(http.TestReq.get("/").host(proxy)).status == 200
+            assert http.call_req(http.TestReq.get("/").host("other.example.test")).status == 403
+            assert http.call_req(http.TestReq.get("/unexpected").host(host)).status == 404
+            assert http.call_req(http.TestReq.get("/inbox/").host(host)).status == 404
+            assert http.call_req(http.TestReq.get("/inbox/protocol.txt").host(host)).status == 404
+            assert http.call_req(http.TestReq.post("/api/other").host(host)).status == 404
+            assert http.call_req(http.TestReq.post("/api/pair").host(host)).status == 403
+        }
+    }
+}
+
+test "the inbox command requires a sender page and accepts only an exact HTTPS proxy" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        std.sys.Env.Test.push_arg("inbox")
+        assert blooddrop.signal.community.main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("inbox <inbox.html>")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("/inbox.html")
+        std.sys.write_text("/inbox.html", "<script>incomplete()</script>")?
+        assert blooddrop.signal.community.main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("one script and one style")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("9100")
+        std.sys.Env.Test.push_arg("--trusted-origin")
+        std.sys.Env.Test.push_arg("https://phone.example.test/inbox/")
+        assert blooddrop.signal.community.main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("exact HTTPS origin")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "inbox mode exposes only its pinned sender, exact protocol marker and private pairing" {
+    provide { std.sys.Host } {
+        let page = "<style>body{}</style><script>send()</script>"
+        let .Some(policy) = page_policy(page) else { assert false; return }
+        let table = std.sync.Shared.new_mutex(Table { entries: std.SecureMap.new<str, Entry>()? })
+        defer std.sync.Shared.release_mutex(move table)
+        let host = "127.0.0.1:9100"
+        let proxy = "phone.example.test:9443"
+        let origin = "https://$proxy"
+        provide { Server(table.share(), host.clone(), .Some(origin.clone()), .Inbox, page.clone(), policy.clone()) } {
+            for authority in [host.clone(), proxy.clone()] {
+                let app = http.call_req(http.TestReq.get("/inbox/").host(authority))
+                assert app.status == 200
+                assert app.body_text()? == page
+                assert app.content_type() == .Some("text/html; charset=utf-8")
+                assert app.header("content-security-policy") == .Some(policy[..])
+                let marker = http.call_req(http.TestReq.get("/inbox/protocol.txt").host(authority))
+                assert marker.status == 200
+                assert marker.content_type() == .Some("text/plain")
+                assert marker.body_text()? == blooddrop.rooms.INBOX_PROTOCOL
+                assert marker.header("cache-control") == .Some("no-store")
+                assert marker.header("x-content-type-options") == .Some("nosniff")
+            }
+            for path in ["/", "/inbox", "/inbox/index.html", "/protocol.txt", "/api/inbox/offer", "/api/pro/plan"] {
+                assert http.call_req(http.TestReq.get(path).host(host)).status == 404
+            }
+            for path in ["/inbox/", "/inbox/protocol.txt"] {
+                assert http.call_req(http.TestReq.get(path).host("unknown.test")).status == 403
+                assert http.call_req(http.TestReq.get("$path?x=1").host(proxy)).status == 403
+                assert http.call_req(http.TestReq.post(path).host(proxy)).status == 405
+            }
+            let id = std.text.repeat("1", 64)
+            let proof = std.text.repeat("2", 64)
+            let key = std.text.join(["04", std.text.repeat("c", 128)], "")
+            let create = "$id open $proof $key -"
+            let request = http.TestReq.post("/api/pair").host(proxy)
+                .header("Content-Type", "application/octet-stream").body_bytes(create)
+            assert http.call_req(request.header("Origin", origin)).status == 200
+            for (authority, sender, status) in [
+                (host.clone(), "http://$host", 200u16), (host.clone(), origin.clone(), 200u16),
+                (proxy.clone(), "http://$host", 403u16), (proxy.clone(), "https://other.test", 403u16),
+            ] {
+                let lookup = http.TestReq.post("/api/pair").host(authority).header("Origin", sender)
+                    .header("Content-Type", "application/octet-stream").body_bytes("$id key - - -")
+                assert http.call_req(lookup).status == status
+            }
+        }
+    }
+}

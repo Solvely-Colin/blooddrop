@@ -1,0 +1,273 @@
+namespace blooddrop
+
+priv fn inbox_test_digest(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn inbox_refused(root: str, device: str, name: str, size: u64, digest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc } {
+    let opened: Option<bool> = try {
+        let file = inbox_open(root, device, name, size, digest)?
+        InboxFile.close(move file)
+        true
+    }
+    opened.is_none()
+}
+
+test "inbox names are visible portable leaves" {
+    for name in ["", ".", "..", ".part", "a/b", "a\\b", "sub/../b", "C:file", "a.", "con.txt", "x\n"] {
+        assert !inbox_name(name)
+    }
+    assert !inbox_name(std.text.repeat("a", 256))
+    assert inbox_name("Résumé 01.mp4")
+}
+
+test "inbox resumes in bounded reads and verifies a duplicate without writing" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let device = std.text.repeat("a", 64)
+        let name = "clip.mov"
+        let final = temp.join(name)?
+        let prefix = std.text.repeat("x", READ_SIZE + 17)
+        let full = prefix.clone()
+        full.push("end")
+        let digest = inbox_test_digest(full)
+        let part = temp.join(inbox_part(device, name, full.len(), digest))?
+        {
+            let file = inbox_open(root, device, name, full.len(), digest)?
+            defer InboxFile.close(move file)
+            assert InboxFile.prepare(mut file)?
+            assert InboxFile.offset(file) == 0
+            assert InboxFile.prefix(file) == inbox_test_digest("")
+            InboxFile.append(mut file, prefix)?
+            assert !std.sys.Fs.exists(final)?
+            assert (std.sys.Fs.stat(part)?.mode & 0o777) == 0o600
+            assert inbox_refused(root, device, name, full.len(), digest)
+        }
+        {
+            let file = inbox_open(root, device, name, full.len(), digest)?
+            defer InboxFile.close(move file)
+            assert !InboxFile.prepare(mut file)?
+            assert InboxFile.offset(file) == READ_SIZE
+            assert InboxFile.prepare(mut file)?
+            assert InboxFile.offset(file) == prefix.len()
+            assert InboxFile.prefix(file) == inbox_test_digest(prefix)
+            let over = try { InboxFile.append(mut file, "four")?; false } catch { Failure.Rejected => true, _ => ? }
+            assert over
+            assert std.sys.Fs.stat(part)?.len == prefix.len()
+            InboxFile.append(mut file, "end")?
+            assert !std.sys.Fs.exists(final)?
+            InboxFile.commit(mut file)?
+            assert !std.sys.Fs.exists(part)?
+            assert std.sys.Fs.read_text(final)? == full
+        }
+        let original = std.sys.Fs.stat(final)?
+        let repeated = inbox_open(root, device, name, full.len(), digest)?
+        defer InboxFile.close(move repeated)
+        assert !InboxFile.prepare(mut repeated)?
+        assert InboxFile.prepare(mut repeated)?
+        assert InboxFile.offset(repeated) == full.len()
+        assert InboxFile.prefix(repeated) == digest
+        InboxFile.commit(mut repeated)?
+        assert std.sys.Fs.stat(final)? == original
+        assert !std.sys.Fs.exists(part)?
+    }
+}
+
+test "empty inbox files publish only with the correct digest and attempts are isolated" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let device = std.text.repeat("a", 64)
+        let other = std.text.repeat("b", 64)
+        let digest = inbox_test_digest("")
+        assert inbox_refused(root, "invalid", "zero", 0, digest)
+        assert inbox_refused(root, device, "zero", 0, "invalid")
+        assert inbox_refused(root, device, "zero", MAX_EXACT_OFFSET + 1, digest)
+        assert inbox_refused(root, device, "../zero", 0, digest)
+        assert std.sys.Fs.list(root)?.is_empty()
+        let empty = inbox_open(root, device, "zero", 0, digest)?
+        defer InboxFile.close(move empty)
+        assert InboxFile.prepare(mut empty)?
+        InboxFile.commit(mut empty)?
+        assert std.sys.Fs.stat(temp.join("zero")?)?.len == 0
+        let hash = inbox_test_digest("abc")
+        let first = inbox_open(root, device, "x", 3, hash)?
+        defer InboxFile.close(move first)
+        assert InboxFile.prepare(mut first)?
+        InboxFile.append(mut first, "a")?
+        let second = inbox_open(root, other, "x", 3, hash)?
+        defer InboxFile.close(move second)
+        assert InboxFile.prepare(mut second)?
+        assert InboxFile.offset(second) == 0
+        InboxFile.append(mut second, "xyz")?
+        let refused = try { InboxFile.commit(mut second)?; false } catch { Failure.Transfer => true, _ => ? }
+        assert refused
+        assert !std.sys.Fs.exists(temp.join("x")?)?
+        InboxFile.append(mut first, "bc")?
+        InboxFile.commit(mut first)?
+        assert std.sys.Fs.read_text(temp.join("x")?)? == "abc"
+    }
+}
+
+test "inbox never replaces a destination created during transfer or accepts a same-size conflict" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let device = std.text.repeat("b", 64)
+        let final = temp.join("file")?
+        let digest = inbox_test_digest("new")
+        let file = inbox_open(temp.path(), device, "file", 3, digest)?
+        defer InboxFile.close(move file)
+        assert InboxFile.prepare(mut file)?
+        InboxFile.append(mut file, "new")?
+        std.sys.write_text(final, "old")?
+        let occupied = try { InboxFile.commit(mut file)?; false } catch {
+            std.os.Errno { code } => code == std.os.EEXIST,
+            _ => ?,
+        }
+        assert occupied
+        let other = inbox_open(temp.path(), device, "file", 3, digest)?
+        defer InboxFile.close(move other)
+        let conflict = try { let _ = InboxFile.prepare(mut other)?; false } catch { Failure.File => true, _ => ? }
+        assert conflict
+        assert std.sys.Fs.read_text(final)? == "old"
+    }
+}
+
+test "a failed digest can restart without publishing the invalid staging file" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let device = std.text.repeat("c", 64)
+        let hash = inbox_test_digest("abc")
+        let target = temp.join("retry")?
+        {
+            let file = inbox_open(temp.path(), device, "retry", 3, hash)?
+            defer InboxFile.close(move file)
+            assert InboxFile.prepare(mut file)?
+            InboxFile.append(mut file, "bad")?
+            let refused = try { InboxFile.commit(mut file)?; false } catch { Failure.Transfer => true, _ => ? }
+            assert refused
+        }
+        assert !std.sys.Fs.exists(target)?
+        let retry = inbox_open(temp.path(), device, "retry", 3, hash)?
+        defer InboxFile.close(move retry)
+        assert InboxFile.prepare(mut retry)?
+        assert InboxFile.offset(retry) == 0
+        assert InboxFile.prefix(retry) == inbox_test_digest("")
+        InboxFile.append(mut retry, "abc")?
+        InboxFile.commit(mut retry)?
+        assert std.sys.Fs.read_text(target)? == "abc"
+    }
+}
+
+test "inbox refuses linked paths and a substituted partial" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let device = std.text.repeat("c", 64)
+        let digest = inbox_test_digest("one")
+        let part = temp.join(inbox_part(device, "file", 3, digest))?
+        let existing = temp.join("original")?
+        std.sys.write_text(existing, "one")?
+        std.sys.Fs.symlink(existing, temp.join("linked")?)?
+        std.sys.Fs.symlink(root, temp.join("alias")?)?
+        std.sys.Fs.symlink(existing, part)?
+        assert inbox_refused(root, device, "linked", 3, digest)
+        assert inbox_refused(temp.join("alias")?, device, "other", 3, digest)
+        assert inbox_refused(root, device, "file", 3, digest)
+        std.sys.Fs.remove(part)?
+        let file = inbox_open(root, device, "file", 3, digest)?
+        defer InboxFile.close(move file)
+        assert InboxFile.prepare(mut file)?
+        InboxFile.append(mut file, "one")?
+        std.sys.Fs.rename(part, temp.join("kept")?)?
+        std.sys.Fs.symlink(existing, part)?
+        let conflict = try { InboxFile.commit(mut file)?; false } catch { Failure.File => true, _ => ? }
+        assert conflict
+        assert std.sys.Fs.read_text(existing)? == "one"
+        assert !std.sys.Fs.exists(temp.join("file")?)?
+    }
+}
+
+test "inbox refuses exposed roots and nonprivate staging files" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let device = std.text.repeat("a", 64)
+        let hash = inbox_test_digest("abc")
+        let dir = directory(root, 0)?
+        defer dir.close_quiet()
+        std.os.fchmod(dir.raw_fd(), 0o755)?
+        assert inbox_refused(root, device, "data", 3, hash)
+        std.os.fchmod(dir.raw_fd(), 0o700)?
+        let part = inbox_part(device, "data", 3, hash)
+        let fd = dir.open_at_bytes(part, std.sys.open_flags(.CreateNew), 0o600)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o644)?
+        assert inbox_refused(root, device, "data", 3, hash)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        dir.link_at_bytes(part, dir, "alias", 0)?
+        assert inbox_refused(root, device, "data", 3, hash)
+        assert std.sys.Fs.stat(temp.join("alias")?)?.len == 0
+    }
+}
+
+test "inbox limits writes to received bytes without preallocating a large offer" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let device = std.text.repeat("e", 64)
+        let size = 4294967297u64
+        let hash = std.text.repeat("2", 64)
+        let part = temp.join(inbox_part(device, "large", size, hash))?
+        let file = inbox_open(temp.path(), device, "large", size, hash)?
+        defer InboxFile.close(move file)
+        assert InboxFile.prepare(mut file)?
+        InboxFile.append(mut file, "part")?
+        let refused = try { InboxFile.commit(mut file)?; false } catch { Failure.Transfer => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.stat(part)?.len == 4
+        assert !std.sys.Fs.exists(temp.join("large")?)?
+    }
+}
+
+test "inbox can finish cleanup after interruption between atomic publish and unlink" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("inbox")?
+        defer temp.close_quiet()
+        let device = std.text.repeat("d", 64)
+        let hash = inbox_test_digest("done")
+        let part = inbox_part(device, "file", 4, hash)
+        {
+            let file = inbox_open(temp.path(), device, "file", 4, hash)?
+            defer InboxFile.close(move file)
+            assert InboxFile.prepare(mut file)?
+            InboxFile.append(mut file, "done")?
+        }
+        let dir = directory(temp.path(), 0)?
+        defer dir.close_quiet()
+        dir.link_at_bytes(part, dir, "file", 0)?
+        assert inbox_refused(temp.path(), device, "file", 4, inbox_test_digest("else"))
+        let duplicate = inbox_open(temp.path(), device, "file", 4, hash)?
+        defer InboxFile.close(move duplicate)
+        assert InboxFile.prepare(mut duplicate)?
+        assert InboxFile.offset(duplicate) == 4
+        InboxFile.commit(mut duplicate)?
+        assert !std.sys.Fs.exists(temp.join(part)?)?
+        assert std.sys.Fs.stat(temp.join("file")?)?.nlink == 1
+        assert std.sys.Fs.read_text(temp.join("file")?)? == "done"
+    }
+}

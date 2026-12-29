@@ -1,0 +1,14 @@
+namespace blooddrop.web
+
+test "the web path bridge rejects malformed or mismatched lists and reports the item" {
+    assert paths(b"folder/a\nnext/b", 2) == 0
+    assert paths(b"folder/a\nfolder/A", 2) == 2
+    assert paths(b"safe\n../bad", 2) == 2
+    assert paths(b"a\nb\nc", 2) == 3
+    assert paths(b"a", 2) == 2
+    assert paths(b"bad\n", 2) == 2
+    assert paths(b"", 0) == 1
+    assert paths(b"a", queue_limit(0) + 1) == 1
+    assert queue_limit(3) == 64
+    assert queue_limit(4) == 0
+}

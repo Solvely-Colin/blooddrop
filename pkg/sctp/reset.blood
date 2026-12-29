@@ -1,0 +1,112 @@
+namespace sctp
+
+@derive(Copy)
+priv struct Reset {
+    priv local: u32
+    priv peer: u32
+    priv sending: Option<u16> = .None
+    priv incoming: Option<u16> = .None
+    priv finished: Option<u16> = .None
+    priv attempts: u64 = 0
+    priv due: u64 = 0
+    priv last: u32 = 0
+    priv replied: bool = false
+    priv response: Option<u32> = .None
+    priv result: u32 = 0
+}
+
+/// Start one outgoing stream reset after queued DATA drains.
+pub fn Association.reset_stream(mut a: Association, stream: u16) fails { Error } {
+    if !a.config.features.reset { fail .Unsupported }
+    if a.state != .Established { fail .Closing }
+    let _ = lane(a.config, stream)?
+    if a.tx.queued != 0 || a.reset.sending is .Some(_) || a.reset.finished is .Some(_) { fail .WouldBlock }
+    a.reset.last = advance(a.config.local.initial_tsn, a.tx.next + 0xffffffff)
+    a.reset.sending = .Some(stream)
+    a.reset.attempts = 0
+    a.reset.due = a.now
+}
+
+/// The application can reset the matching outgoing stream to complete a WebRTC close.
+pub fn Association.take_incoming_reset(mut a: Association) -> Option<u16> {
+    let stream = a.reset.incoming
+    a.reset.incoming = .None
+    stream
+}
+
+pub fn Association.take_outgoing_reset(mut a: Association) -> Option<u16> {
+    let stream = a.reset.finished
+    a.reset.finished = .None
+    stream
+}
+
+priv fn reconfigure(mut a: Association, chunk: [u8]) fails { Error } {
+    if !a.config.features.reset { fail .Unsupported }
+    if chunk.len() < 16 || std.bytes.load_u16_be(chunk, 6).to_u64() != chunk.len() - 4 { fail .InvalidPacket }
+    let kind = std.bytes.load_u16_be(chunk, 4)
+    let seq = std.bytes.load_u32_be(chunk, 8)
+    if kind == 16 {
+        if chunk.len() != 16 { fail .InvalidPacket }
+        let .Some(stream) = a.reset.sending else { return }
+        if seq != a.reset.local || a.reset.attempts == 0 { return }
+        let result = std.bytes.load_u32_be(chunk, 12)
+        if result == 6 { return }
+        if result > 1 { fail .Unsupported }
+        let id = lane(a.config, stream)?
+        a.tx.ordered[id] = 0
+        a.tx.unordered[id] = 0
+        a.reset.finished = .Some(stream)
+        a.reset.sending = .None
+        a.reset.local = advance(a.reset.local, 1)
+        return
+    }
+    if kind != 13 || chunk.len() != 22 { fail .Unsupported }
+    let stream = std.bytes.load_u16_be(chunk, 20)
+    let id = lane(a.config, stream)?
+    let last = std.bytes.load_u32_be(chunk, 16)
+    let next = advance(a.config.peer.initial_tsn, a.rx.contiguous)
+    a.reset.response = .Some(seq)
+    if a.reset.replied && advance(seq, 1) == a.reset.peer {
+        a.reset.result = 1
+    } else if seq != a.reset.peer {
+        a.reset.result = 5
+    } else {
+        a.reset.result = 6
+        if distance(next, last) < 0x80000000 || a.reset.incoming is .Some(_) { return }
+        for cursor in a.rx.head..a.rx.end {
+            let i = cursor % a.config.slots
+            if a.rx.ring[i].bytes.len() > 0 && !a.rx.ring[i].consumed && a.rx.ring[i].stream == stream { return }
+        }
+        a.rx.sequence[id] = 0
+        a.reset.peer = advance(seq, 1)
+        a.reset.incoming = .Some(stream)
+        a.reset.replied = true
+        a.reset.result = 1
+    }
+}
+
+priv fn reset_packet(mut a: Association, now: u64) -> bool fails { Error } {
+    if a.reset.response is .Some(seq) {
+        header(mut a.control, a.config.local.port, a.config.peer.port, a.config.peer.tag)
+        a.control.push_u32_be(0x82000010)
+        a.control.push_u32_be(0x0010000c)
+        a.control.push_u32_be(seq)
+        a.control.push_u32_be(a.reset.result)
+        a.reset.response = .None
+    } else {
+        let .Some(stream) = a.reset.sending else { return false }
+        if now < a.reset.due { return false }
+        if a.reset.attempts >= 11 { fail .TimedOut }
+        header(mut a.control, a.config.local.port, a.config.peer.port, a.config.peer.tag)
+        a.control.push_u32_be(0x82000016)
+        a.control.push_u32_be(0x000d0012)
+        a.control.push_u32_be(a.reset.local)
+        a.control.push_u32_be(advance(a.reset.peer, 0xffffffff))
+        a.control.push_u32_be(a.reset.last)
+        a.control.push_u16_be(stream)
+        a.reset.due = now + std.num.min(60000, a.tx.timeout << a.reset.attempts)
+        a.reset.attempts += 1
+    }
+    seal(mut a.control)
+    true
+}

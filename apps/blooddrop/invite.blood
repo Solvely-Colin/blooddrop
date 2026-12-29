@@ -1,0 +1,379 @@
+namespace blooddrop
+
+/// Hosted client only. Short codes identify ephemeral public keys, never encryption keys.
+/// The browsers encrypt the descriptions before posting them to the rendezvous.
+priv const INVITES: str = r###"
+let room=null,expiryTimer;
+const alphabet='0123456789ABCDEFGHJKMNPQRSTVWXYZ',utf=new TextEncoder();
+const randomProof=()=>hex(crypto.getRandomValues(new Uint8Array(32)));
+const sha=async text=>new Uint8Array(await crypto.subtle.digest('SHA-256',utf.encode(text)));
+async function codeFor(key){
+ const hash=await sha('blooddrop/v1/key/'+key);
+ let code='',acc=0,bits=0;
+ for(const byte of hash){
+  acc=(acc<<8)|byte;bits+=8;
+  while(bits>=5){bits-=5;code+=alphabet[(acc>>>bits)&31];if(code.length===12)return code}
+ }
+}
+// Aliases apply only when reading a one-time invitation. Requests always
+// stay on the receiving page's origin.
+function invitationOrigin(origin){
+ if(origin===location.origin)return true;
+ /*MANAGED_INVITE*/
+}
+function codeFrom(value){
+ let code=value.trim();
+ if(/^https?:/i.test(code)){
+   const link=new URL(code);
+   if(!invitationOrigin(link.origin)||link.pathname!=='/'||link.href.includes('?')||link.username||link.password)throw Error();
+   code=link.hash.slice(1);
+ }
+ code=code.toUpperCase().replace(/[\s-]/g,'').replace(/O/g,'0').replace(/[IL]/g,'1');
+ if(code.length!==12||Array.from(code).some(c=>!alphabet.includes(c)))throw Error();
+ return code;
+}
+/*PAIR_CRYPTO*/
+async function seal(keys,role,description){
+ return encryptText(await keys(role),udpOnly(description));
+}
+async function unseal(keys,role,value){
+ return {type:role,sdp:safeSdp(await decryptText(await keys(role),value),role)};
+}
+function payload(r,op,key='-',data='-'){
+ return utf.encode([r.id,op,op==='key'?'-':r.proof,key,data].join(' '));
+}
+function retire(notify=true){
+ clearInterval(expiryTimer);
+ const r=room;room=null;
+ hide('invite','offline');
+ el('short').textContent='';el('offer').value='';
+ if(!r)return;
+ shortcuts?.clear(r.publication);
+ r.control.abort();
+ if(notify&&r.created&&!(r.retryAt>Date.now()))fetch('/api/pair',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
+    headers:{'Content-Type':'application/octet-stream'},body:payload(r,'close'),keepalive:true}).catch(()=>{});
+}
+async function call(r,op,key,data){
+ const body=payload(r,op,key,data);
+ if(body.length>16384)throw Error();
+ const prefer=op==='offer'&&!r.binding;
+ const headers={'Content-Type':'application/octet-stream'};
+ if(prefer)headers.Prefer='wait=20';
+ for(let i=0;r.binding||i<3;i++){
+  if(dead||room!==r||Date.now()>=r.expires)throw Error();
+  if(r.binding)await waitNetwork(r);
+  if(dead||room!==r)throw Error();
+  const control=new AbortController();
+  const cancel=()=>control.abort();r.control.signal.addEventListener('abort',cancel,{once:true});
+  const timer=setTimeout(cancel,prefer?25000:6500);
+  let status;
+  try{
+    const response=await fetch('/api/pair',{method:'POST',headers,
+       credentials:'omit',cache:'no-store',redirect:'error',body,signal:control.signal});
+    if(room!==r||dead)throw Error();
+    if(prefer){
+     r.waited=response.headers?.get('Preference-Applied')==='wait=20';
+     if(response.status===429){
+      const seconds=response.headers?.get('Retry-After');
+      if(/^[1-9][0-9]{0,2}$/.test(seconds)){
+       r.retryAt=Date.now()+Number(seconds)*1000;
+       if(r.retryAt<r.expires){
+        warn('This network is busy. Keeping your invitation open until pairing can retry.');
+        return '';
+       }
+      }
+     }else if(r.retryAt&&response.ok){
+      r.retryAt=0;warn('');
+     }
+    }
+    if(response.status===204)return '';
+    if(response.status===200){
+      const text=await response.text();
+      if(room===r&&!dead&&text&&text.length<=16384)return text;
+    }else status=response.status;
+  }catch{}finally{clearTimeout(timer);r.control.signal.removeEventListener('abort',cancel)}
+  // A first-attempt limit precedes admission. A retry can follow a lost
+  // acknowledgement, so keep the close for any ambiguous earlier attempt.
+  if(status===429&&i===0&&(op==='open'||op==='join'))r.created=false;
+  // Only an unclaimed recovery lookup may arrive before its owner.
+  if(status&&status<500&&!(r.binding&&status===404&&op==='key'&&!r.created))
+   throw Object.assign(Error(),{status});
+  // Retry a transport error even if the headers arrived before the body failed.
+  if(room===r&&(r.binding||i<2))await new Promise(done=>setTimeout(done,r.binding?flow.delay(i+1):300*(i+1)));
+ }
+ throw Error();
+}
+async function waitFor(r,op){
+ // The initial offer waits on a person. The remaining operations wait on
+ // the other browser. Give each write time to propagate before polling.
+ const first=op==='offer';
+ const delays=first?[180,360,650,900]:[160,240,360,560,850,1250,2000];
+ for(let i=0;;i++){
+   const pause=delays[i]??(first&&i<13?1050:first&&i<20?1800:3000);
+   const delay=first&&!r.binding?Math.max(r.waited?delays[0]:pause,(r.retryAt||0)-Date.now()):pause;
+   await new Promise(done=>{
+    const finish=()=>{clearTimeout(timer);r.control.signal.removeEventListener('abort',finish);done()};
+    const timer=setTimeout(finish,delay);
+    r.control.signal.addEventListener('abort',finish,{once:true});
+   });
+   if(room!==r||dead||Date.now()>=r.expires)throw Error();
+   const value=await call(r,op);
+   if(value)return value;
+ }
+}
+async function beginRoom(code){
+ const id=hex(await sha('blooddrop/v1/room/'+code));
+ if(dead||stopped())throw Error();
+ return useRoom(id,Date.now()+180000);
+}
+function useRoom(id,expires,binding){
+ const r={id,proof:randomProof(),expires,binding,control:new AbortController(),created:false};
+ room=r;
+ return r;
+}
+function explain(error){
+ if(error.status===429)return 'Too many pairing attempts. Wait a minute or pair offline.';
+ if(error.status===404||error.status===409)return 'That invitation is expired, unavailable or already claimed. Ask for a fresh code.';
+ return 'The pairing service could not connect these devices. Try again or pair offline.';
+}
+function pairing(r,peer){
+ return !dead&&phase==='connect'&&room===r&&peer===pc;
+}
+function signaling(waitForOwner=false){
+ clearTimeout(timer);
+ if(resuming())return;
+ // The owner might be honoring one shared-network cooldown. The room
+ // lease still applies. ICE and reversal keep their shorter deadlines.
+ timer=setTimeout(()=>{
+  reportSetup('signaling','exchange deadline');
+  fail('Pairing timed out. Create a fresh invitation.');
+ },waitForOwner?105000:45000);
+ show('cancel');el('cancel').textContent='Cancel';
+}
+async function makeOffer(peer,keys){
+ wire(peer.createDataChannel('drop',{ordered:true,protocol:'blooddrop.v2'}));
+ await peer.setLocalDescription(await peer.createOffer());
+ await gather(peer);
+ return seal(keys,'offer',peer.localDescription.sdp);
+}
+async function makeAnswer(peer,keys,offer){
+ await peer.setRemoteDescription(await unseal(keys,'offer',offer));
+ await peer.setLocalDescription(await peer.createAnswer());
+ await gather(peer);
+ return seal(keys,'answer',peer.localDescription.sdp);
+}
+function dialing(r,peer){
+ if(!pairing(r,peer))return;
+ clearInterval(expiryTimer);
+ r.ready=true;
+ watch(45000);
+ trackSetup(peer,r);
+ if(r.failure){setupFailed(r.failure);return}
+ if(!reversed)watchRetry(r,peer);
+}
+// Fast connections do no extra polling. Slower peers can each report a
+// failed first attempt without relying on simultaneous browser timeouts.
+async function watchRetry(r,peer){
+ for(let i=0;pairing(r,peer)&&Date.now()<r.expires;i++){
+  // Check more frequently during the early failure window only.
+  await new Promise(done=>setTimeout(done,i===0?1500:i<=6?1000:2500));
+  if(!pairing(r,peer))return;
+  let value;
+  try{value=await call(r,sender?'check':'next')}catch(error){
+   if(error.status||!pairing(r,peer))return;
+   continue;
+  }
+  if(!value)continue;
+  if(pairing(r,peer))reverseOnFailure('peer requested retry',sender?'':value);
+  return;
+ }
+}
+function reverseOnFailure(cause,offer=''){
+ const r=room;
+ if(!r||Date.now()>=r.expires||r.binding&&!permitted(r,2))return false;
+ // A browser can report ICE failure before the answer POST completes.
+ if(!r.ready){r.failure=cause;return true}
+ if(reversed)return false;
+ try{retryPeer(cause)}catch{
+  stopSetup('connect','retry unavailable','This browser could not start a second connection. Try a fresh invitation.');
+  return true;
+ }
+ r.ready=false;r.failure=null;
+ signaling();
+ const peer=pc;
+ reverse(r,peer,offer).catch(error=>{
+  if(pairing(r,peer))stopSetup('signaling','retry exchange failed',explain(error));
+ });
+ return true;
+}
+async function reverse(r,peer,offer){
+ // Keep the paired identities. Separate the retry's encryption keys from
+ // the first exchange and let the new peer generate fresh ICE and DTLS.
+ const keys=role=>r.keys('reverse/'+role);
+ if(sender){
+  const description=await makeOffer(peer,keys);
+  if(!pairing(r,peer))return;
+  await call(r,'reverse','-',description);
+  const answer=await waitFor(r,'finish');
+  if(!pairing(r,peer))return;
+  await peer.setRemoteDescription(await unseal(keys,'answer',answer));
+ }else{
+  listenForChannel(peer);
+  if(!offer){
+   await call(r,'retry');
+   offer=await waitFor(r,'next');
+  }
+  if(!pairing(r,peer))return;
+  peerAnswer=true;
+  const answer=await makeAnswer(peer,keys,offer);
+  if(!pairing(r,peer))return;
+  await call(r,'reply','-',answer);
+ }
+ dialing(r,peer);
+}
+// Both initial pairing and authenticated recovery use the same room machine.
+async function ownerExchange(r,local){
+ const peer=pc;
+ const reply=await waitFor(r,'offer');
+ if(!pairing(r,peer))return;
+ if(!r.binding){
+  setupStarted=performance.now();
+  shortcuts?.clear(r.publication);r.publication=null;
+  hide('exchange','invite','qrArea','offline');panel('Pairing','Waiting for a direct connection');
+  clearInterval(expiryTimer);
+  title('Connecting…','Check the numbers together before sending.');
+ }
+ signaling();
+ const [remote,offer]=reply.split(' ');
+ r.keys=await derive(local,remote,r);
+ if(!pairing(r,peer))return;
+ const answer=await makeAnswer(peer,r.keys,offer);
+ if(!pairing(r,peer))return;
+ await call(r,'answer','-',answer);
+ dialing(r,peer);
+}
+async function guestExchange(r,code){
+ const peer=pc;
+ const [remote,local]=await Promise.all([call(r,'key'),makeKeys()]);
+ if(!r.binding&&await codeFor(remote)!==code)throw Error();
+ r.keys=await derive(local,remote,r);
+ if(!pairing(r,peer))return;
+ signaling();
+ const offer=await makeOffer(peer,r.keys);
+ if(!pairing(r,peer))return;
+ r.created=true;
+ await call(r,'join',local.publicKey,offer);
+ if(!pairing(r,peer))return;
+ if(!r.binding){
+  // Only a successfully submitted first offer can wait on a busy sender.
+  signaling(true);
+  hide('entry','pair','offline');el('answer').value='';panel('Pairing','Keep both devices online');
+  title('Connecting…','Waiting for the sender’s answer.');
+ }
+ const answer=await waitFor(r,'take');
+ if(!pairing(r,peer))return;
+ if(answer==='retry'){
+  const next=await call(r,'next');
+  if(!pairing(r,peer))return;
+  if(!next)throw Error();
+  r.ready=true;
+  if(!reverseOnFailure('peer requested retry',next))throw Error();
+  return;
+ }
+ peerAnswer=true;
+ await peer.setRemoteDescription(await unseal(r.keys,'answer',answer));
+ dialing(r,peer);
+}
+async function invite(){
+ title('Creating your link…','Your file stays on this device.');hide('entry','exchange');
+ if(!sync)show('offline');
+ let r;
+ try{
+  const local=await makeKeys(),code=await codeFor(local.publicKey);
+  r=await beginRoom(code);r.created=true;
+  await call(r,'open',local.publicKey);
+  if(dead||r!==room)return;
+  const formatted=code.match(/.{4}/g).join('-'),link=location.origin+'/#'+formatted;
+  root.classList.add('pairing');hide('panelStatus','dropzone','art');
+  el('panelLabel').textContent='Scan to receive';drawQR(link);
+  el('offer').value=link;el('codeLabel').textContent='Private invitation';
+  el('short').textContent=formatted;el('copy').textContent='Copy link';
+  title('Share privately','On the other device, open the link or choose Receive and scan the QR code or enter this code.');
+  show('pair','exchange','qrArea','invite');shortcuts?.publish();if(navigator.share)show('shareCode');
+  const update=()=>{
+    const s=Math.max(0,Math.ceil((r.expires-Date.now())/1000));
+    el('expiry').textContent='Expires in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+    if(!s&&r===room)fail('Your invitation expired. Create a fresh one.');
+  };
+  update();expiryTimer=setInterval(update,1000);
+  await ownerExchange(r,local);
+ }catch(error){if(!dead&&(!r||room===r)){const manual=!sync;fail(explain(error));if(manual)show('offline')}}
+}
+async function redeem(){
+ if(waiting||dead)return;
+ let code,pickup;
+ try{
+  pickup=shortcuts?.parse(el('answer').value);
+  if(!pickup)code=codeFrom(el('answer').value);
+ }catch{warn('Enter all 12 characters or paste a link from this site.');return}
+ waiting=true;el('join').disabled=true;warn('');closeCamera();hide('reach');
+ if(pickup){
+  const original=el('answer').value;
+  try{
+   code=await shortcuts.read(pickup);
+   if(dead)return;
+   if(el('answer').value!==original)throw Error();
+  }catch{
+   if(!dead){
+    waiting=false;el('join').disabled=false;show('reach');
+    warn('No current invitation. Ask the sender to select this shortcut, then choose Connect again.');
+   }
+   return;
+  }
+ }
+ setupStarted=performance.now();
+ let r;
+ try{
+   r=await beginRoom(code);
+   await guestExchange(r,code);
+ }catch(error){
+   if(dead||r&&room!==r)return;
+   retire();
+   if(!channel){waiting=false;el('join').disabled=false;show('offline','reach');warn(explain(error))}
+   else{fail(explain(error));show('offline')}
+ }
+}
+function receiveInvite(){
+ hide('dropzone','exchange','install');show('reset','pair','entry','offline');
+ title('Receive files','Enter the sender’s code, paste their link or scan their QR code.');
+ panel('Private pairing','No account required');
+ el('inputLabel').textContent='Pairing code or link';el('answer').placeholder='XXXX-XXXX-XXXX';
+ el('answer').maxLength=512;el('answer').rows=1;
+ shortcuts?.choices();
+ if(initialCode){
+   try{
+    const pickup=shortcuts?.parse(initialCode);
+    if(pickup)shortcuts.select(pickup);
+    else{
+     el('answer').value=codeFrom(initialCode).match(/.{4}/g).join('-');
+     title('You’re invited','Choose Connect to claim this private invitation.');
+    }
+   }catch{warn('That link is invalid.')}
+   initialCode='';
+ }
+}
+function useScannedCode(text){
+ const pickup=shortcuts?.parse(text);
+ if(pickup)shortcuts.select(pickup);
+ else{
+  el('answer').value=codeFrom(text).match(/.{4}/g).join('-');
+  if(shortcuts)hide('incomingBox');
+ }
+ closeCamera();el('join').focus();warn('Invitation scanned. Choose Connect to claim it.');
+}
+el('offline').onclick=()=>openView(direction,true,queue?queue.items.map(item=>({...item})):selected,internet);
+"###
+
+priv fn invite_script(aliases: str) -> str {
+    INVITES.replace("/*MANAGED_INVITE*/", aliases).replace("/*PAIR_CRYPTO*/", PAIR_CRYPTO)
+}

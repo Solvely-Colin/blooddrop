@@ -1,0 +1,169 @@
+namespace sctp
+
+/// Packet size includes the SCTP common header. Deduct IP, UDP and DTLS overhead beforehand.
+@derive(Copy)
+pub struct Config {
+    pub local: Endpoint
+    pub peer: Endpoint
+    pub stream: u16
+    pub mtu: u64
+    pub slots: u64
+    pub peer_window: u32
+    pub ipv6: bool
+    pub features: Features = Features {}
+}
+
+pub struct Association {
+    priv config: Config
+    priv tx: Sender
+    priv rx: Receiver
+    priv now: u64
+    priv control: Vec<u8>
+    priv discovery: Discovery
+    priv reset: Reset
+    priv cookie: Vec<u8>
+    priv cookie_ack: bool
+    priv heartbeat: Vec<u8>
+    priv state: State
+    priv close_due: u64
+    priv close_attempts: u64
+}
+
+priv fn validate(local: Endpoint, port: u16, mtu: u64, slots: u64) fails { Error } {
+    if local.port == 0 || port == 0 || local.tag == 0 ||
+        mtu < 256 || mtu > 65532 || mtu % 4 != 0 ||
+        slots < 4 || slots > 65535 || mtu * slots > 33554432 {
+        fail .InvalidConfig
+    }
+}
+
+/// Start at the negotiated TSNs of a fresh association with one ordered stream.
+pub fn Association.established(config: Config) -> Association fails { Error } {
+    validate(config.local, config.peer.port, config.mtu, config.slots)?
+    if config.peer.tag == 0 || config.stream == 65535 || config.features.streams == 0 ||
+        (config.features.streams > 1 && config.stream >= config.features.streams) { fail .InvalidConfig }
+    Association {
+        config: config,
+        tx: sender(config),
+        rx: receiver(config),
+        now: 0,
+        control: Vec.with_capacity<u8>(config.mtu),
+        discovery: Discovery { lower: config.mtu, upper: config.mtu },
+        reset: Reset { local: config.local.initial_tsn, peer: config.peer.initial_tsn },
+        cookie: [], cookie_ack: false,
+        heartbeat: Vec.with_capacity<u8>(config.mtu),
+        state: .Established, close_due: 0, close_attempts: 0,
+    }
+}
+
+priv fn tick(mut a: Association, now: u64) fails { Error } {
+    if now < a.now || now > std.u64.MAX - 60000 { fail .InvalidTime }
+    a.now = now
+}
+
+/// Queue one complete ordered user message or leave the queue unchanged.
+pub fn Association.send(mut a: Association, ppid: u32, bytes: [u8]) fails { Error } {
+    if a.state != .Established { fail .Closing }
+    a.send_message(Message { stream: a.config.stream, ppid: ppid }, bytes, a.now)?
+}
+
+/// Supply one authenticated SCTP packet and a monotonic time in milliseconds.
+pub fn Association.receive(mut a: Association, bytes: [u8], now: u64) fails { Error } {
+    let c = a.config
+    verify(bytes, c.peer.port, c.local.port, c.local.tag)?
+    tick(mut a, now)?
+    if a.state == .Aborted { fail .Closing }
+    if a.state == .Closed {
+        if bytes.len() == 16 && bytes[12] == 8 {
+            a.state = .CompletePending
+            return
+        }
+        fail .Closing
+    }
+    chunks(mut a, bytes, 12, now)?
+}
+
+priv fn chunks(mut a: Association, bytes: [u8], start: u64, now: u64) fails { Error } {
+    let c = a.config
+    let at = start
+    while at < bytes.len() {
+        let size = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        let chunk = bytes[at..at + size]
+        match chunk[0] {
+            0 | 64 => {
+                if a.state == .ShutdownReceived || a.state == .ShutdownAckSent ||
+                    a.state == .CompletePending { fail .Closing }
+                accept(mut a.rx, c, chunk)?
+                if a.state == .ShutdownSent { a.close_due = now }
+            },
+            130 => reconfigure(mut a, chunk)?,
+            192 | 194 => forward(mut a.rx, c, chunk)?,
+            3 => acknowledge(mut a.tx, c, chunk, now)?,
+            4 => {
+                if size < 8 || aligned(size) + 12 > c.mtu ||
+                    std.bytes.load_u16_be(chunk, 4) != 1 ||
+                    std.bytes.load_u16_be(chunk, 6).to_u64() != size - 4 { fail .InvalidPacket }
+                header(mut a.heartbeat, c.local.port, c.peer.port, c.peer.tag)
+                a.heartbeat.push(5)
+                a.heartbeat.push_bytes(chunk[1..size])
+                seal(mut a.heartbeat)
+            },
+            5 => confirm(mut a, chunk),
+            6 => {
+                a.state = .Aborted
+                return
+            },
+            7 => on_shutdown(mut a, chunk, now)?,
+            8 => {
+                if size != 4 { fail .InvalidPacket }
+                if a.state == .ShutdownSent || a.state == .ShutdownAckSent {
+                    a.state = .CompletePending
+                }
+            },
+            10 => {
+                if a.cookie.len() == 0 || !std.bytes.eq(chunk[4..size], a.cookie.view_of()) { fail .InvalidPacket }
+                a.cookie_ack = true
+            },
+            11 => if size != 4 { fail .InvalidPacket },
+            14 => {
+                if size != 4 { fail .InvalidPacket }
+                if a.state == .ShutdownAckSent { a.state = .Closed }
+                return
+            },
+            _ => if chunk[0] < 128 { fail .Unsupported },
+        }
+        at += aligned(size)
+    }
+}
+
+/// Consume the returned packet before polling again. Flush pending SACKs before DATA.
+pub fn Association.poll(mut a: Association, now: u64) -> Option<[u8]> from { a } fails { Error } {
+    tick(mut a, now)?
+    if a.state == .Closed || a.state == .Aborted { return .None }
+    if a.cookie_ack {
+        header(mut a.control, a.config.local.port, a.config.peer.port, a.config.peer.tag)
+        a.control.push_u32_be(0x0b000004)
+        seal(mut a.control)
+        a.cookie_ack = false
+        return .Some(a.control.view_of())
+    }
+    if a.heartbeat.len() != 0 {
+        std.mem.swap(mut a.control, mut a.heartbeat)
+        a.heartbeat.clear()
+        return .Some(a.control.view_of())
+    }
+    if a.rx.pending {
+        sack(mut a.rx, a.config, mut a.control)
+        return .Some(a.control.view_of())
+    }
+    if a.config.features.reset && reset_packet(mut a, now)? { return .Some(a.control.view_of()) }
+    if a.is_probing() && probe(mut a, now) { return .Some(a.control.view_of()) }
+    if closing_packet(mut a, now)? { return .Some(a.control.view_of()) }
+    transmit(mut a.tx, a.config, now)?
+}
+
+/// Returns the PPID and replaces out only when the next complete message is available.
+pub fn Association.read(mut a: Association, mut out: Vec<u8>) -> Option<u32> fails { Error } {
+    let .Some(message) = a.read_message(mut out)? else { return .None }
+    .Some(message.ppid)
+}

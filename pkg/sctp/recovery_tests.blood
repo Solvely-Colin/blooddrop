@@ -1,0 +1,109 @@
+namespace sctp
+
+test "congestion avoidance retains one window of ACK credit until fully utilized" {
+    let s = sender(config(true))
+    s.window = 6000
+    s.threshold = 4800
+    s.outstanding = 4000
+    grow(mut s, 1200, 4000)
+    assert s.window == 6000
+    assert s.credit == 4000
+    grow(mut s, 1200, 4000)
+    assert s.window == 6000
+    assert s.credit == 6000
+    s.outstanding = 6000
+    grow(mut s, 1200, 1000)
+    assert s.window == 7200
+    assert s.credit == 1000
+}
+
+/// Lose the first two TSNs, then deliver three fresh gap acknowledgments.
+priv fn paired_loss(mut a: Association, mut b: Association) fails { Error } {
+    for i in 0..5 { a.send(53, b"x")? }
+    for i in 0..5 {
+        let bytes = packet(mut a, i)?
+        if i < 2 { continue }
+        b.receive(bytes.view_of(), i)?
+        let ack = packet(mut b, i)?
+        a.receive(ack.view_of(), i)?
+    }
+}
+
+test "fast recovery repairs adjacent loss before the first retry is acknowledged" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    paired_loss(mut a, mut b)?
+    let outstanding = a.tx.outstanding
+    let first = packet(mut a, 5)?
+    let deadline = a.deadline()
+    let window = a.congestion_window()
+    let second = packet(mut a, 6)?
+    assert std.bytes.load_u32_be(first.view_of(), 16) == 0xfffffffe
+    assert std.bytes.load_u32_be(second.view_of(), 16) == 0xffffffff
+    assert a.deadline() == deadline
+    assert a.congestion_window() == window
+    assert a.tx.outstanding == outstanding
+    assert a.retransmissions() == 2
+    assert a.poll(7)? is .None
+    b.receive(second.view_of(), 8)?
+    b.receive(first.view_of(), 9)?
+    let ack = packet(mut b, 9)?
+    a.receive(ack.view_of(), 10)?
+    assert a.buffered() == 0
+    assert a.tx.outstanding == 0
+}
+
+test "a late gap acknowledgement cancels a queued repair" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    paired_loss(mut a, mut b)?
+    let _ = packet(mut a, 5)?
+    b.receive(a.tx.ring[1].packet.view_of(), 6)?
+    let ack = packet(mut b, 6)?
+    a.receive(ack.view_of(), 7)?
+    assert a.poll(8)? is .None
+    assert a.retransmissions() == 1
+}
+
+test "secondary fast retransmission waits for congestion credit" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    a.tx.window = 8 * 1188
+    let payload = Vec.filled<u8>(1172, 3)
+    for i in 0..8 { a.send(53, payload.view_of())? }
+    for i in 0..8 {
+        let bytes = packet(mut a, i)?
+        if i < 5 { continue }
+        b.receive(bytes.view_of(), i)?
+        let ack = packet(mut b, i)?
+        a.receive(ack.view_of(), i)?
+    }
+    let _ = packet(mut a, 8)?
+    assert a.tx.outstanding > a.congestion_window()
+    assert a.poll(9)? is .None
+    assert a.retransmissions() == 1
+}
+
+test "T3 and route change do not consume fast recovery hints" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    paired_loss(mut a, mut b)?
+    let _ = packet(mut a, 1000)?
+    assert a.poll(1001)? is .None
+    a.reset_path(true, 1002)?
+    assert a.poll(1003)? is .None
+}
+
+test "a shorter SACK during recovery reports no misses above its highest TSN" {
+    let a = Association.established(config(true))?
+    let b = Association.established(config(false))?
+    paired_loss(mut a, mut b)?
+    let first = packet(mut a, 5)?
+    // Model a receiver that has discarded its out-of-order data.
+    let empty = Association.established(config(false))?
+    empty.receive(first.view_of(), 6)?
+    let ack = packet(mut empty, 6)?
+    a.receive(ack.view_of(), 7)?
+    assert a.tx.head == 1
+    assert a.tx.ring[2].missing == 0
+}

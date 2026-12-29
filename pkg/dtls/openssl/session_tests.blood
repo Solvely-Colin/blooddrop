@@ -1,0 +1,144 @@
+namespace dtls.openssl
+
+priv fn forward(mut sender: Session, mut receiver: Session) needs { Sys } fails { Error } {
+    while sender.poll()? is .Some(packet) {
+        assert packet.len() <= 1200
+        receiver.receive(packet)?
+    }
+}
+
+priv fn connect(mut a: Session, mut b: Session) needs { Sys } fails { Error } {
+    let client = a.fingerprint()
+    let server = b.fingerprint()
+    assert client != server
+    b.start(.Server, client)?
+    a.start(.Client, server)?
+    assert a.timeout_ms() is .Some(_)
+    for i in 0..12 {
+        forward(mut a, mut b)?
+        forward(mut b, mut a)?
+        if a.state() == .Connected && b.state() == .Connected { return }
+    }
+    fail .Protocol
+}
+
+test "mutually pinned peers negotiate and exchange records" {
+    provide { Sys } {
+        let a = Session.new(1200)?
+        defer Session.close(move a)
+        let b = Session.new(1200)?
+        defer Session.close(move b)
+        assert (try a.send(b"plaintext")) is .Err(.InvalidState)
+        connect(mut a, mut b)?
+        assert a.payload_limit() >= 1100 && a.payload_limit() < 1200
+        a.send(b"drop")?
+        forward(mut a, mut b)?
+        let .Some(bytes) = b.read()? else { assert false; return }
+        assert std.bytes.eq(bytes, b"drop")
+        assert b.read()? is .None
+    }
+}
+
+priv fn mismatch(mut a: Session, mut b: Session, client_wrong: bool) needs { Sys } fails { Error } {
+    let bad = dtls.Fingerprint { bytes: [0; 32] }
+    let peer = if client_wrong { bad } else { b.fingerprint() }
+    let local = if client_wrong { a.fingerprint() } else { bad }
+    b.start(.Server, local)?
+    a.start(.Client, peer)?
+    for i in 0..8 {
+        forward(mut a, mut b)?
+        forward(mut b, mut a)?
+    }
+}
+
+test "wrong fingerprint on either endpoint fails closed" {
+    provide { Sys } {
+        for i in 0..2 {
+            let a = Session.new(1200)?
+            defer Session.close(move a)
+            let b = Session.new(1200)?
+            defer Session.close(move b)
+            assert (try mismatch(mut a, mut b, i == 0)) is .Err(.Protocol)
+            assert a.state() == .Failed || b.state() == .Failed
+            assert a.payload_limit() == 0 && b.payload_limit() == 0
+            assert (try a.send(b"secret")) is .Err(.InvalidState)
+            assert (try b.send(b"secret")) is .Err(.InvalidState)
+        }
+    }
+}
+
+test "corrupt and replayed records deliver nothing and fresh records still work" {
+    provide { Sys } {
+        let a = Session.new(1200)?
+        defer Session.close(move a)
+        let b = Session.new(1200)?
+        defer Session.close(move b)
+        connect(mut a, mut b)?
+        a.send(b"first")?
+        let .Some(wire) = a.poll()? else { assert false; return }
+        let damaged = Vec.new<u8>()
+        damaged.push_bytes(wire)
+        let last = damaged.len() - 1
+        damaged[last] = damaged[last] ^ 1
+        b.receive(damaged.view_of())?
+        assert b.read()? is .None
+        b.receive(wire)?
+        let .Some(good) = b.read()? else { assert false; return }
+        assert std.bytes.eq(good, b"first")
+        b.receive(wire)?
+        assert b.read()? is .None
+        a.send(b"second")?
+        forward(mut a, mut b)?
+        let .Some(next) = b.read()? else { assert false; return }
+        assert std.bytes.eq(next, b"second")
+    }
+}
+
+test "exact record size, backpressure and bidirectional shutdown" {
+    provide { Sys } {
+        let a = Session.new(1200)?
+        defer Session.close(move a)
+        let b = Session.new(1200)?
+        defer Session.close(move b)
+        connect(mut a, mut b)?
+        let data = Vec.filled<u8>(a.payload_limit() + 1, 69)
+        assert (try a.send(data.view_of())) is .Err(.InvalidSize)
+        let message = data.view_of()[0..data.len() - 1]
+        a.send(message)?
+        assert (try a.send(b"busy")) is .Err(.DrainFirst)
+        forward(mut a, mut b)?
+        let .Some(original) = b.read()? else { assert false; return }
+        assert std.bytes.eq(original, message)
+        a.shutdown()?
+        forward(mut a, mut b)?
+        assert b.read()? is .None
+        assert b.state() == .Closing
+        b.shutdown()?
+        forward(mut b, mut a)?
+        a.shutdown()?
+        assert a.state() == .Closed && b.state() == .Closed
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn loopback(mut a: Session, mut b: Session, payload: [u8]) needs { Sys } fails { Error } {
+    for i in 0..1024 {
+        a.send(payload)?
+        let .Some(packet) = a.poll()? else { fail .Protocol }
+        b.receive(packet)?
+        let .Some(bytes) = b.read()? else { fail .Protocol }
+        assert std.bytes.eq(payload, bytes)
+    }
+}
+
+test "reuse Blood buffers for 1024 datagrams after setup" {
+    provide { Sys } {
+        let a = Session.new(1280)?
+        defer Session.close(move a)
+        let b = Session.new(1280)?
+        defer Session.close(move b)
+        connect(mut a, mut b)?
+        let data = Vec.filled<u8>(1200, 37)
+        loopback(mut a, mut b, data.view_of())?
+    }
+}

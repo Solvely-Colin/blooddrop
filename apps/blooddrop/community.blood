@@ -1,0 +1,13 @@
+namespace blooddrop.community
+
+/// Write the community page without linking the desktop sender or operator tools.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.eprintln("Usage: blooddrop-community > index.html")
+            return 2
+        }
+        std.sys.Stdio.write_out(blooddrop.self_hosted_page())?
+        0
+    }
+}

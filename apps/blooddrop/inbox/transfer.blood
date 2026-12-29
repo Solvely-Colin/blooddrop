@@ -1,0 +1,186 @@
+namespace blooddrop
+
+// One immutable file per connection. The transfer identity travels only
+// inside a pinned DTLS session over the reliable data channel.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct InboxOffer {
+    priv name: str
+    priv size: u64
+    priv digest: str
+}
+
+priv fn inbox_offer(bytes: [u8], maximum: u64) -> InboxOffer fails { Failure } {
+    if bytes.len() > 2048 { fail .Rejected }
+    let .Ok(file) = try std.json.decode_bytes<InboxOffer>(bytes) else { fail .Rejected }
+    if !inbox_name(file.name) || !digest_text(file.digest) ||
+        file.size > maximum || file.size > MAX_EXACT_OFFSET { fail .Rejected }
+    move file
+}
+
+priv const INBOX_IDLE_MS: u64 = 60000
+
+priv struct InboxPeer {
+    priv channel: webrtc.data.Channel
+    priv message: Vec<u8>
+    priv seen: u64
+    priv authorized: u64
+}
+
+priv fn inbox_authorize(root: str, device: str) needs { std.os.Libc } fails { Failure } {
+    let .Some(key) = trusted_device(root, device) else { fail .Rejected }
+    std.text.zeroize(mut key)
+}
+
+// Keep ICE, DTLS and SCTP moving while the receiver rehashes a prefix.
+priv fn inbox_tick(mut peer: InboxPeer, mut t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session,
+    mut a: sctp.Association, state: str, device: str, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Random, dtls.openssl.Sys }
+    fails { std.os.Errno, std.sys.IoError, dtls.openssl.Error, ice.Error, stun.Error, sctp.Error, Failure } {
+    if now - peer.seen > INBOX_IDLE_MS { fail Failure.Timeout }
+    if now - peer.authorized >= 1000 {
+        inbox_authorize(state, device)?
+        peer.authorized = now
+    }
+    let sent = transmit(t, fd, mut session, mut a, now, 4)?
+    let busy = pump(mut t, fd, mut session, now)?
+    if !t.plain.is_empty() { a.receive(t.plain.view_of(), now)? }
+    if a.state() != .Established { fail Failure.Disconnected }
+    busy || sent
+}
+
+priv fn inbox_metadata(mut peer: InboxPeer, mut t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session,
+    mut a: sctp.Association, config: InboxConfig, device: str) -> InboxOffer
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, dtls.openssl.Sys }
+    fails { Failure, std.sys.IoError, std.os.Errno, dtls.openssl.Error, webrtc.data.Error, ice.Error, stun.Error, sctp.Error } {
+    let checked = 0u64
+    loop {
+        let now = now_ms() - t.epoch
+        let busy = inbox_tick(mut peer, mut t, fd, mut session, mut a, config.state, device, now)?
+        while a.read_message(mut peer.message)? is .Some(info) {
+            if info.stream != 0 || !info.ordered { fail Failure.Rejected }
+            let event = peer.channel.receive(info.ppid, true, peer.message.view_of())?
+            if event is .Accepted(ack) {
+                let .Some(options) = peer.channel.options() else { fail Failure.Rejected }
+                if options.label != "drop" || options.protocol != "blooddrop.inbox.v1" ||
+                    !options.ordered || options.reliability != .Reliable { fail Failure.Rejected }
+                a.send(50, ack.view_of())?
+            } else if event is .Text {
+                // A phone pairs before hashing so large media cannot outlive
+                // its invitation. Only increasing progress extends the wait.
+                let .Ok(text) = try std.text.from_utf8_slice(peer.message.view_of()) else { fail Failure.Rejected }
+                if text.starts_with("checking ") {
+                    let at = count(text[9..text.len()])?
+                    if at <= checked || at > config.maximum { fail Failure.Rejected }
+                    checked = at
+                    peer.seen = now
+                    continue
+                }
+                return inbox_offer(peer.message.view_of(), config.maximum)?
+            } else { fail Failure.Rejected }
+        }
+        if !busy { pause() }
+    }
+}
+
+// Best effort only. A receiver-side error must never turn into success,
+// even if SCTP has already closed before a cancellation can leave.
+priv fn inbox_cancel(t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session, mut a: sctp.Association)
+    needs { std.sys.Net, std.sys.Stdio, dtls.openssl.Sys } {
+    if (try a.send(51, b"cancel")) is .Err(_) { return }
+    let sent: Option<bool> = try transmit(t, fd, mut session, mut a, now_ms() - t.epoch, 4)
+    if sent != .Some(true) { std.sys.Stdio.eprintln("The cancellation could not be delivered.") }
+}
+
+priv fn inbox_transfer(mut t: Transport, fd: std.os.Fd, mut session: dtls.openssl.Session,
+    mut a: sctp.Association, config: InboxConfig, device: str)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, dtls.openssl.Sys }
+    fails { Failure, std.sys.IoError, std.os.Errno, dtls.openssl.Error, webrtc.data.Error, ice.Error, stun.Error, sctp.Error } {
+    let now = now_ms() - t.epoch
+    let peer = InboxPeer {
+        channel: webrtc.data.Channel.new(.Server, 0, webrtc.data.Limits { send: 256, receive: 16384, capacity: 262144 })?,
+        message: Vec.with_capacity<u8>(16384), seen: now, authorized: now,
+    }
+    let published = false
+    errdefer {
+        // A dropped or expired path is not an explicit refusal. Never send
+        // a terminal cancel for an interrupted session that can reconnect.
+        let tick = now_ms() - t.epoch
+        if !published && peer.channel.state() == .Open && a.state() == .Established &&
+            session.state() == .Connected && tick - peer.seen <= INBOX_IDLE_MS && t.agent.selected(tick).is_some() {
+            inbox_cancel(t, fd, mut session, mut a)
+        }
+    }
+    let offer = inbox_metadata(mut peer, mut t, fd, mut session, mut a, config, device)?
+    inbox_authorize(config.state, device)?
+    let file = inbox_open(config.incoming, device, offer.name, offer.size, offer.digest)?
+    defer InboxFile.close(move file)
+    let checked = 0u64
+    while !InboxFile.prepare(mut file)? {
+        let tick = now_ms() - t.epoch
+        peer.seen = tick
+        let _ = inbox_tick(mut peer, mut t, fd, mut session, mut a, config.state, device, tick)?
+        if a.read_message(mut peer.message)? is .Some(_) { fail Failure.Cancelled }
+        if tick - checked >= 1000 && a.available() >= 64 {
+            let position = InboxFile.offset(file)
+            a.send(51, "checking $position")?
+            checked = tick
+        }
+    }
+    let offset = InboxFile.offset(file)
+    let root = offer.digest
+    let size = offer.size
+    let prefix = InboxFile.prefix(file)
+    let reply = if offset == 0 { "accept" } else { "resume $offset $root $prefix" }
+    a.send(51, reply)?
+    let start = "begin $offset $root"
+    let begun = false
+    let acknowledged = offset
+    let last_check = 0u64
+    loop {
+        let tick = now_ms() - t.epoch
+        if published {
+            // The peer may close as soon as it receives the receipt. A
+            // close here does not undo the already durable publication.
+            if a.buffered() == 0 || tick - peer.seen >= 3000 { return }
+            let drain: Option<bool> = try inbox_tick(mut peer, mut t, fd, mut session, mut a, config.state, device, tick)
+            let .Some(progress) = drain else { return }
+            if !progress { pause() }
+            continue
+        }
+        let busy = inbox_tick(mut peer, mut t, fd, mut session, mut a, config.state, device, tick)?
+        while a.read_message(mut peer.message)? is .Some(info) {
+            if info.stream != 0 || !info.ordered { fail Failure.Rejected }
+            let event = peer.channel.receive(info.ppid, true, peer.message.view_of())?
+            if event is .Binary {
+                if !begun || peer.message.is_empty() { fail Failure.Rejected }
+                InboxFile.append(mut file, peer.message.view_of())?
+                let received = InboxFile.offset(file)
+                if received == size || received - acknowledged >= 65536 {
+                    a.send(51, "ack $received")?
+                    acknowledged = received
+                }
+            } else if event is .Text {
+                let .Ok(text) = try std.text.from_utf8_slice(peer.message.view_of()) else { fail Failure.Rejected }
+                if text == "cancel" { fail Failure.Cancelled }
+                if !begun && text == start {
+                    begun = true
+                } else if !begun && text.starts_with("checking ") {
+                    let progress = count(text[9..text.len()])?
+                    if progress <= last_check || progress > offset { fail Failure.Rejected }
+                    last_check = progress
+                } else if begun && text == "end" && InboxFile.offset(file) == size {
+                    inbox_authorize(config.state, device)?
+                    InboxFile.commit(mut file)?
+                    published = true
+                    peer.seen = tick
+                    a.send(51, "verified $root")?
+                    std.sys.Stdio.write_out("Verified $size bytes, resumed from $offset.\n")?
+                    break
+                } else { fail Failure.Rejected }
+            } else { fail Failure.Rejected }
+            peer.seen = tick
+        }
+        if !busy { pause() }
+    }
+}

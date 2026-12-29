@@ -1,0 +1,163 @@
+namespace blooddrop.signal
+
+priv struct Entry {
+    priv record: str
+    priv expires: u64
+}
+
+priv struct Table {
+    priv entries: std.SecureMap<str, Entry>
+    priv minute: u64 = 0
+    priv creates: u64 = 0
+    priv calls: u64 = 0
+}
+
+priv fn dispatch(mut table: Table, body: str, now: u64) -> blooddrop.rooms.Reply {
+    if table.minute != now / 60000 {
+        table.minute = now / 60000
+        table.creates = 0
+        table.calls = 0
+    }
+    if table.calls >= 12000 { return blooddrop.rooms.Reply { status: 429 } }
+    table.calls += 1
+    let .Some(request) = blooddrop.rooms.Request.parse(body) else { return blooddrop.rooms.Reply { status: 400 } }
+    let id = request.identifier()
+    let result = if table.entries.get_view_str(id) is .Some(entry) {
+        request.step(entry.record, now)
+    } else {
+        let reply = request.step("", now)
+        if !reply.record.is_empty() {
+            if table.creates >= 120 || table.entries.len() >= 512 {
+                return blooddrop.rooms.Reply { status: 429 }
+            }
+            table.creates += 1
+        }
+        move reply
+    }
+    if !result.record.is_empty() {
+        let value = std.mem.replace(mut result.record, "")
+        table.entries.insert(id.to_owned(), Entry { record: value, expires: result.expires })
+    }
+    move result
+}
+
+/// Common no-store policy for the local pairing and trusted inbox services.
+pub fn protect(move reply: http.Response) -> http.Response {
+    reply.with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("X-Frame-Options", "DENY")
+}
+
+// Accept only a browser's exact HTTPS origin serialization. WHATWG URL
+// parsing also accepts non-DNS hostnames, so require a strict DNS name or IP.
+pub fn valid_origin(value: str) -> bool {
+    if !value.starts_with("https://") { return false }
+    let .Ok(url) = try std.url.parse(value) else { return false }
+    if url.origin() != value || url.port == .Some(0) || url.host.ends_with(".") { return false }
+    if url.host.starts_with("[") { return true }
+    let strict = std.url.IdnaOptions { use_std3_ascii_rules: true }
+    (try std.url.domain_to_ascii_with(url.host, strict)) is .Ok(_)
+}
+
+@derive(Copy)
+priv enum Mode { Page, Inbox }
+
+priv fn page_route(mode: Mode) -> str {
+    match mode { .Page => "/", .Inbox => "/inbox/" }
+}
+
+priv layer Server(move store: std.sync.Shared<std.sync.Mutex<Table>>, move host: str, move trusted: Option<str>,
+    mode: Mode, move page: str, move policy: str): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, page_route(mode), 0)?
+        b.add(.Post, "/api/pair", 1)?
+        if mode is .Inbox { b.add(.Get, "/inbox/protocol.txt", 2)? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(error) { return protect(move error) }
+        let .Some(authority) = req.header("host") else { return protect(http.Response.empty(403)) }
+        let local = authority == host
+        if req.query().len() != 0 || (!local && trusted != .Some("https://$authority")) {
+            return protect(http.Response.empty(403))
+        }
+        if req.route_id() == 2 { return protect(http.Response.ok(blooddrop.rooms.INBOX_PROTOCOL.clone())) }
+        if req.route_id() == 0 {
+            return protect(http.Response.ok(page.clone())).with_content_type("text/html; charset=utf-8")
+                .with_header("Permissions-Policy", PERMISSIONS)
+                .with_header("Content-Security-Policy", policy)
+        }
+        // A trusted proxy may rewrite Host to the loopback address. It must
+        // preserve Origin. Never infer either value from forwarding headers.
+        let .Some(origin) = req.header("origin") else { return protect(http.Response.empty(403)) }
+        if (!(local && origin == "http://$host") && trusted != .Some(move origin)) ||
+            req.header("content-type") != .Some("application/octet-stream") {
+            return protect(http.Response.empty(403))
+        }
+        let .Ok(body) = try std.text.from_utf8_slice(req.body_bytes()) else { return protect(http.Response.empty(400)) }
+        let now = std.sys.Clock.now() / 1000000
+        let reply = std.sync.Shared.with_mutex(store, { mut table => dispatch(mut table, body, now) })
+        protect(http.Response.text(reply.status, move reply.body))
+    }
+}
+
+priv const SERVE_USAGE: str = "Usage: blooddrop-signal <index.html> [port [--trusted-origin https://host[:port]]] | inbox <inbox.html> [port [--trusted-origin https://host[:port]]]"
+
+priv fn read_page(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Ok(page) = try std.text.from_utf8_slice(std.sys.Fs.read(path)?.view_of()) else { return .None }
+    let .Some(policy) = page_policy(page) else {
+        std.sys.Stdio.eprintln("Expected the generated BloodDrop page with one script and one style block.")
+        return .None
+    }
+    .Some((page, policy))
+}
+
+priv fn server_port(args: [str]) -> Option<u16> {
+    if args.len() == 1 { return .Some(8787) }
+    if args.len() != 2 && (args.len() != 4 || args[2] != "--trusted-origin") { return .None }
+    let port = std.num.parse_u16(args[1]) ?? return .None
+    if port == 0 { .None } else { .Some(port) }
+}
+
+priv fn run_server(command: [str], usage: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let mode: Mode = if command.len() > 0 && command[0] == "inbox" { .Inbox } else { .Page }
+    let args = if mode is .Inbox { command[1..command.len()] } else { command }
+    let .Some(port) = server_port(args) else { std.sys.Stdio.eprintln(usage); return 2 }
+    let trusted: Option<str> = if args.len() == 4 {
+        if !valid_origin(args[3]) {
+            std.sys.Stdio.eprintln("Expected an exact HTTPS origin without a path, credentials or trailing slash.")
+            return 2
+        }
+        .Some(args[3].clone())
+    } else { .None }
+    let .Some((page, policy)) = read_page(args[0])? else { return 2 }
+    let host = "127.0.0.1:$port"
+    let table = std.sync.Shared.new_mutex(Table { entries: std.SecureMap.new<str, Entry>()? })
+    defer std.sync.Shared.release_mutex(move table)
+    std.sys.Stdio.write_out("BloodDrop http://$host${page_route(mode)}\n")?
+    provide { Server(table.share(), move host, move trusted, mode, move page, move policy) } {
+        let options = http.ServeOptions {
+            config: http.Config { max_body: blooddrop.rooms.MAX_REQUEST, max_chunked_wire: 18000 },
+            max_conns: 128, tick_ms: .Some(1000),
+        }
+        http.serve_with(port, options, { now =>
+            std.sync.Shared.with_mutex(table, { mut state =>
+                state.entries.retain({ _, entry => entry.expires > now })
+            })
+            .Continue
+        })?
+    }
+    0
+}
+
+/// Serve a self-contained page and ephemeral pairing rooms on loopback.
+pub fn serve() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let args = std.os.args()
+    run_server(args.view_of(), SERVE_USAGE)?
+}

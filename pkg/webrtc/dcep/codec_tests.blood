@@ -1,0 +1,80 @@
+namespace webrtc.dcep
+
+priv fn channel(ordered: bool, reliability: Reliability) -> Message {
+    .Open(Open { ordered: ordered, reliability: reliability, priority: 0x1234, label: "drop", protocol: "v1" })
+}
+
+test "open matches Pion datachannel v1.6.4 for every channel type" {
+    let kinds: Vec<u8> = [0, 1, 2, 128, 129, 130]
+    for kind in kinds {
+        let expected: Vec<u8> = [3, kind, 18, 52, 1, 2, 3, 4, 0, 4, 0, 2, 100, 114, 111, 112, 118, 49]
+        let policy: Reliability = match kind & 127 {
+            0 => {
+                expected.put_u32_be(4, 0)
+                .Reliable
+            },
+            1 => .MaxRetransmits(0x01020304),
+            _ => .LifetimeMillis(0x01020304),
+        }
+        let message = channel(kind < 128, policy)
+        assert encode(message)? == expected
+        assert decode(expected.view_of())? == message
+    }
+}
+
+test "ack emits one byte and accepts Pion padding" {
+    let ack: Vec<u8> = [2]
+    let padded: Vec<u8> = [2, 0, 0, 0]
+    assert encode(.Ack)? == ack
+    assert decode(ack.view_of())? == .Ack
+    assert decode(padded.view_of())? == .Ack
+    padded[3] = 1
+    assert (try decode(padded.view_of())) is .Err(_)
+}
+
+test "reliable receive ignores the parameter and send clears it" {
+    let message = channel(true, .Reliable)
+    let bytes = encode(message)?
+    bytes.put_u32_be(4, 0xffffffff)
+    let parsed = decode(bytes.view_of())?
+    assert parsed == message
+    assert encode(parsed)? == encode(message)?
+}
+
+test "reject truncated or trailing data, unknown tags and malformed UTF-8" {
+    let bytes = encode(channel(true, .Reliable))?
+    for n in 0..bytes.len() {
+        assert (try decode(bytes.slice(0, n))) is .Err(_)
+    }
+    bytes.push(0)
+    assert (try decode(bytes.view_of())) is .Err(_)
+    let _ = bytes.pop()?
+    for i in 0..bytes.len() {
+        let bad = bytes.clone()
+        bad[i] = 255
+        if i < 2 || i >= 8 {
+            assert (try decode(bad.view_of())) is .Err(_)
+        }
+    }
+}
+
+test "string lengths count bytes independently including empty and maximum fields" {
+    let large = std.text.repeat("é", 32767)
+    large.push("a")
+    let too_long = std.text.repeat("é", 32768)
+    let fields: Vec<str> = ["", large, too_long]
+    for label in fields {
+        for protocol in fields {
+            let message: Message = .Open(Open {
+                ordered: true, reliability: .Reliable, priority: 0,
+                label: label.clone(), protocol: protocol.clone(),
+            })
+            if label.len() > 65535 || protocol.len() > 65535 {
+                assert (try encode(message)) is .Err(_)
+            } else {
+                let bytes = encode(message)?
+                assert decode(bytes.view_of())? == message
+            }
+        }
+    }
+}

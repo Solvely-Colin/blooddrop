@@ -1,0 +1,136 @@
+namespace blooddrop
+
+/// Hosted recovery is scoped to an accepted transfer in two live pages.
+/// A secret sent inside the verified channel binds fresh encrypted descriptions
+/// to that transfer. No reusable invitation, participant key or file is stored.
+priv const RECOVERY: str = r###"
+function armRecovery(token,request){
+ if(!pairedId||!/^[0-9a-f]{64}$/.test(token)||recovery)throw Error();
+ recovery={token,request,epoch:0,active:false};
+}
+function decision(s,attempt){
+ const elapsed=Math.max(0,performance.now()-s.started,Date.now()-s.wall);
+ return flow.recover(s.epoch,attempt,Math.min(flow.limit,elapsed),
+    !suspended&&navigator.onLine!==false?1:0);
+}
+function permitted(r,attempt){
+ return room===r&&resuming()&&decision(recovery,attempt)!==0;
+}
+async function waitNetwork(r){
+ for(let i=1;room===r&&resuming();i++){
+  const state=decision(recovery,reversed?2:1);
+  if(!state)break;
+  if(state===2)return;
+  await new Promise(done=>setTimeout(done,flow.delay(i)));
+ }
+ throw Error();
+}
+async function recoveryRoom(s){
+ // Distinct outputs for a private room locator and an independent salt
+ // for the fresh ECDH exchange. The locator never authorizes a resume.
+ const bytes=Uint8Array.from(s.token.match(/../g),x=>parseInt(x,16));
+ const key=await crypto.subtle.importKey('raw',bytes,'HKDF',false,['deriveBits']);
+ bytes.fill(0);
+ const bits=new Uint8Array(await crypto.subtle.deriveBits({
+  name:'HKDF',hash:'SHA-256',salt:utf.encode(pairedId),
+  info:utf.encode('blooddrop/v1/reconnect/'+s.epoch)
+ },key,512));
+ if(recovery!==s||!s.active||!decision(s,1)){bits.fill(0);throw Error()}
+ const r=useRoom(hex(bits.subarray(0,32)),s.wall+flow.limit,bits.slice(32));
+ bits.fill(0);
+ return r;
+}
+function eligible(){
+ return recovery&&!resuming()&&['checking','hashing','sending','transfer','receipt','continuation'].includes(phase);
+}
+function giveUp(reason){
+ if(!resuming()||dead||stopped())return;
+ retire();
+ clearInterval(setupTimer);clearTimeout(disconnect);clearTimeout(recovery.deadline);
+ if(sender&&recovery.awaitingReceipt)reason='Delivery unconfirmed. Ask the receiver whether the file verified.';
+ recovery.active=false;
+ phase=sender?'sending':'transfer';
+ interrupt(reason);
+}
+async function reconnect(){
+ const s={...recovery,active:true,epoch:recovery.epoch+1,started:performance.now(),wall:Date.now(),
+          awaitingReceipt:phase==='receipt',waiting:false,pending:null};
+ recovery=s;
+ phase='recovering';
+ clearTimeout(timer);clearTimeout(disconnect);clearInterval(reportTimer);
+ wakeSender();endPower();
+ // Invalidate the old reader and channel before any await. The receiver
+ // has drained its ordered message queue and may still have a short batch.
+ channel=null;
+ pc.close();
+ hide('pause','rate','skipFile');show('cancel');
+ title('Reconnecting…','Keep both pages open. Your file and progress stay on these devices.');
+ panel('Recovering the connection','Waiting for a direct path');
+ el('state').textContent='Reconnecting';
+ try{
+  if(!flow)flow=await engine();
+  if(recovery!==s||!s.active)return;
+  if(!decision(s,1)){giveUp('Automatic recovery limit reached.');return}
+  const remaining=flow.limit-Math.max(0,Date.now()-s.wall,performance.now()-s.started);
+  s.deadline=setTimeout(()=>{
+   if(recovery===s&&s.active)giveUp('Connection recovery timed out.');
+  },Math.max(0,remaining));
+  if(!sender&&rootHash){
+   serial=serial.then(flush);
+   await serial;
+   if(recovery!==s||!s.active)return;
+   if(received&&!sync)show('checkpoint');
+  }
+  const r=await recoveryRoom(s);
+  await waitNetwork(r);
+  if(room!==r||recovery!==s||!s.active)return;
+  replacePeer();
+  reversed=false;phase='connect';
+  if(sender){
+   listenForChannel(pc);
+   const local=await makeKeys();
+   r.created=true;
+   await call(r,'open',local.publicKey);
+   await ownerExchange(r,local);
+  }else await guestExchange(r);
+ }catch{
+  if(recovery===s&&s.active)giveUp('Could not restore the private connection.');
+ }
+}
+async function resumeChannel(){
+ const s=recovery;
+ const state=decision(s,reversed?2:1);
+ if(!state){giveUp('Connection recovery timed out.');return}
+ if(state===1){s.waiting=true;phase='recovering';return}
+ if(channel?.readyState!=='open'){giveUp('The new connection closed.');return}
+ clearTimeout(s.deadline);clearTimeout(timer);
+ s.active=false;s.waiting=false;
+ recoveryTime+=Math.max(0,performance.now()-s.started);
+ recoveries++;
+ phase=sender?'continuation':'checking';
+ title('Resuming…','Checking the saved position before continuing.');
+ panel('Reconnected','Encrypted · WebRTC');watch(60000);keepAwake();
+ if(sender){
+  if(s.pending){const message=s.pending;s.pending=null;senderMessage({data:message})}
+  return;
+ }
+ if(sync?.destination&&!await syncWritable(sync))return;
+ if(dead||recovery!==s||phase!=='checking'||s.active)return;
+ remotePause=false;
+ if(queue&&!sync)show('skipFile');
+ const request=received&&rootHash?'resume '+received+' '+rootHash+' '+digest(hash.clone()):s.request;
+ send('continue '+(paused?'1 ':'0 ')+request);
+}
+function recoveryControl(value){
+ if(phase==='offered'){
+  const fields=/^approve ([0-9a-f]{64}) (.+)$/.exec(value);
+  if(!fields)throw Error();
+  armRecovery(fields[1],fields[2]);
+  return fields[2];
+ }
+ const fields=/^continue ([01]) (.+)$/.exec(value);
+ if(!fields||!recovery)throw Error();
+ remotePause=fields[1]==='1';
+ return fields[2];
+}
+"###

@@ -1,0 +1,8 @@
+Package {
+    name: "blooddrop-signal"
+    entry: "blooddrop.signal.community.main"
+    deps: [
+        Dep { name: "blooddrop.rooms" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

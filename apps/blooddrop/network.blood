@@ -1,0 +1,122 @@
+namespace blooddrop
+
+/// Prefer a private interface over VPN, link-local or public addresses.
+/// The local mode filters UDP sources to this host.
+priv fn interface_ip(mode: Reach, explicit: str) -> std.sys.Ipv4Addr needs { std.sys.Net } fails { std.sys.IoError, Failure } {
+    let addresses = std.sys.Net.local_addrs()?
+    for ip in addresses {
+        if private_ip(ip) && (explicit.is_empty() || ip.text() == explicit) { return ip }
+    }
+    if mode == .Internet {
+        for ip in addresses {
+            if public_ip(ip) && (explicit.is_empty() || ip.text() == explicit) { return ip }
+        }
+    }
+    if mode != .Local || !explicit.is_empty() { fail Failure.Address }
+    std.sys.Ipv4Addr.LOCALHOST
+}
+
+priv fn private_ip(ip: std.sys.Ipv4Addr) -> bool {
+    let bits = ip.bits()
+    bits >> 24 == 10 || bits >> 20 == 0xac1 || bits >> 16 == 0xc0a8
+}
+
+@derive(Copy, Eq)
+priv enum Reach {
+    Local
+    Lan
+    Internet
+    Inbox
+}
+
+/// Public IPv4 unicast only. Never proactively check special-use destinations
+/// from signaling. Private peers can still initiate an authenticated LAN check.
+priv fn public_ip(ip: std.sys.Ipv4Addr) -> bool {
+    let n = ip.bits()
+    let first = n >> 24
+    if private_ip(ip) || first == 0 || first == 127 || first >= 224 { return false }
+    if n >> 22 == 0x191 || n >> 16 == 0xa9fe || n >> 17 == 0x6309 { return false }
+    let net = n >> 8
+    net != 0xc00000 && net != 0xc00002 && net != 0xc05863 && net != 0xc63364 && net != 0xcb0071
+}
+
+priv fn admit(mode: Reach, local: std.sys.SocketAddr, source: std.sys.SocketAddr) -> bool {
+    if source.port() == 0 { return false }
+    if mode == .Local { return source.ip() == local.ip() }
+    let .V4 { ip, .. } = source else { return false }
+    // Respond to authenticated checks on a LAN, routed network or overlay.
+    if mode == .Inbox { return private_ip(ip) || public_ip(ip) || ip.bits() >> 22 == 0x191 }
+    private_ip(ip) || (mode == .Internet && public_ip(ip))
+}
+
+/// Reuse the transfer socket. Its mapping may differ from a second socket's mapping.
+priv fn binding(fd: std.os.Fd, server: std.sys.SocketAddr) -> std.sys.SocketAddr
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, std.os.Errno, stun.Error } {
+    let tx = stun.Transaction.binding(server, ice.io.transaction_id()?, 0, 2300)?
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let start = now_ms()
+    loop {
+        let now = now_ms() - start
+        if tx.poll(now)? is .Some(packet) {
+            let _ = std.sys.Net.send_to(fd, server, packet)?
+        }
+        buf.clear()
+        match try std.sys.Net.recv_from(fd, mut buf, 2048) {
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e }
+                pause()
+            },
+            .Ok(info) => {
+                if info.addr != server { continue }
+                if (try tx.mapped(info.addr, buf.view_of(), now)) is .Ok(addr) {
+                    let .V4 { ip, port } = addr else { fail stun.Error.InvalidAddress }
+                    if !public_ip(ip) || port == 0 { fail stun.Error.InvalidAddress }
+                    return addr
+                }
+            },
+        }
+    }
+}
+
+priv fn discover(fd: std.os.Fd) -> Option<std.sys.SocketAddr>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let .Ok(addresses) = try std.sys.Dns.resolve(STUN_HOST) else { return .None }
+    for address in addresses {
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(address) else { continue }
+        if !public_ip(ip) { continue }
+        let result: Option<std.sys.SocketAddr> = try binding(fd, std.sys.SocketAddr.v4(ip, STUN_PORT))
+        return result
+    }
+    .None
+}
+
+priv fn reflexive(mapped: std.sys.SocketAddr) -> webrtc.sdp.Candidate {
+    let candidate = ice.Candidate.new(mapped, .ServerReflexive, 65535)
+    webrtc.sdp.Candidate {
+        foundation: "2", kind: candidate.kind, priority: candidate.priority,
+        address: .Numeric(mapped), related: .Some(std.sys.SocketAddr.unspecified(0)),
+    }
+}
+
+priv fn require_direct(remote: webrtc.sdp.Description) fails { webrtc.sdp.Error } {
+    for item in remote.candidates {
+        if item.kind == .Relay { fail .Unsupported }
+    }
+}
+
+/// Use the socket's base address locally even when advertising its public mapping.
+/// Bound the number of proactive destinations from a manually supplied offer.
+priv fn seed_checks(mut agent: ice.Agent, host: ice.Candidate, candidates: Vec<webrtc.sdp.Candidate>)
+    fails { ice.Error } {
+    let count: u64 = 0
+    for item in candidates {
+        if count >= 8 { break }
+        if item.kind != .Host && item.kind != .ServerReflexive { continue }
+        let .Numeric(addr) = item.address else { continue }
+        let .V4 { ip, port } = addr else { continue }
+        if !public_ip(ip) || port < 1024 { continue }
+        agent.add(host, ice.Candidate.new(addr, item.kind, (65535 - count).to_u16()))?
+        count += 1
+    }
+}

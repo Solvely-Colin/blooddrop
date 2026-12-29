@@ -1,0 +1,190 @@
+namespace blooddrop.rooms
+
+priv fn locator() -> str { std.text.repeat("b", 64) }
+priv fn token(ch: str) -> str { std.text.repeat(ch, 64) }
+priv fn point(ch: str) -> str { std.text.join(["04", std.text.repeat(ch, 128)], "") }
+priv fn post(record: str, fields: str, now: u64) -> Reply {
+    let name = locator()
+    let .Some(request) = Request.parse("$name $fields") else { return status(400) }
+    request.step(record, now)
+}
+
+test "expiry checks read the same fixed deadline for a live room and its tombstone" {
+    let owner = token("1")
+    let key = point("a")
+    let created = post("", "open $owner $key -", 400)
+    let closed = post(created.record, "close $owner - -", 800)
+    assert deadline(created.record) == .Some(400 + TTL_MS)
+    assert deadline(closed.record) == .Some(400 + TTL_MS)
+    assert deadline(created.record.replace(locator(), "invalid")).is_none()
+    assert deadline(created.record.replace(std.text.show(created.expires), "0")).is_none()
+    assert deadline("").is_none()
+    assert deadline("{}").is_none()
+    assert deadline(std.text.repeat("0", MAX_RECORD + 1)).is_none()
+}
+
+test "the owner may wait for the first offer only until the original deadline" {
+    let owner = token("1")
+    let other = token("2")
+    let key = point("a")
+    let created = post("", "open $owner $key -", 100)
+    let pending = post(created.record, "offer $owner - -", created.expires - 1)
+    assert pending.status == 204
+    assert pending.record.is_empty()
+    assert pending.expires == created.expires
+    assert post(created.record, "offer $other - -", 101).expires == 0
+    assert post(created.record, "check $owner - -", 101).expires == 0
+    assert post(created.record, "offer $owner - -", created.expires).expires == 0
+    let closed = post(created.record, "close $owner - -", 102)
+    assert post(closed.record, "offer $owner - -", 103).expires == 0
+}
+
+test "one guest and one answer with role separation, harmless retries and a tombstone" {
+    let sender = token("1")
+    let guest = token("2")
+    let other = token("3")
+    let a = point("a")
+    let b = point("b")
+    let offer = std.text.repeat("X", 80)
+    let answer = std.text.repeat("Y", 80)
+    let created = post("", "open $sender $a -", 100)
+    assert created.status == 200 && created.expires == 180100
+    assert !created.record.contains(sender)
+    assert post(created.record, "open $other $b -", 101).status == 409
+    assert post(created.record, "key - - -", 101).body == a
+    assert post(created.record, "answer $sender - $answer", 101).status == 409
+    assert post(created.record, "offer $sender - -", 101).status == 204
+    let claimed = post(created.record, "join $guest $b $offer", 102)
+    assert claimed.status == 200 && claimed.expires == created.expires
+    assert !claimed.record.contains(guest)
+    assert post(claimed.record, "join $guest $b $offer", 103).status == 200
+    assert post(claimed.record, "join $other $b $offer", 103).status == 409
+    assert post(claimed.record, "key - - -", 103).status == 404
+    assert post(claimed.record, "offer $guest - -", 103).status == 404
+    assert post(claimed.record, "offer $sender - -", 104).body == "$b $offer"
+    assert post(claimed.record, "take $guest - -", 104).status == 204
+    assert post(claimed.record, "answer $guest - $answer", 105).status == 404
+    let ready = post(claimed.record, "answer $sender - $answer", 106)
+    assert ready.status == 200 && ready.expires == created.expires
+    let retry = post(ready.record, "answer $sender - $answer", 107)
+    assert retry.status == 200 && retry.record.is_empty() && retry.expires == 0
+    assert post(ready.record, "answer $sender - $offer", 107).status == 409
+    assert post(ready.record, "take $other - -", 108).status == 404
+    assert post(ready.record, "take $guest - -", 109).body == answer
+    let expired = post(ready.record, "take $guest - -", ready.expires)
+    assert expired.status == 404 && expired.body.is_empty() && expired.record.is_empty()
+    assert post(ready.record, "close $other - -", 110).status == 404
+    let done = post(ready.record, "close $guest - -", 111)
+    assert done.expires == created.expires
+    assert !done.record.contains(offer) && !done.record.contains(answer)
+    assert !done.record.contains(a) && !done.record.contains(b)
+    assert !done.record.contains(digest(sender)) && !done.record.contains(digest(guest))
+    assert post(done.record, "take $guest - -", 112).status == 404
+    assert post(done.record, "open $other $b -", 112).status == 404
+}
+
+test "sender cancellation hides an unclaimed room until its original deadline" {
+    let sender = token("1")
+    let public = point("a")
+    let created = post("", "open $sender $public -", 100)
+    let done = post(created.record, "close $sender - -", 102)
+    assert done.status == 200 && done.expires == created.expires
+    assert !done.record.contains(public) && !done.record.contains(digest(sender))
+    assert post(done.record, "key - - -", 103).status == 404
+    assert post(done.record, "open $sender $public -", 104).status == 404
+    assert post(done.record, "offer $sender - -", 105).status == 404
+}
+
+test "time limits apply even when the storage cleanup alarm is delayed" {
+    let sender = token("a")
+    let key = point("e")
+    let created = post("", "open $sender $key -", 10)
+    let premature = post(created.record, "key - - -", 9)
+    assert premature.status == 404
+    assert premature.body.is_empty()
+    assert premature.record.is_empty()
+    assert post(created.record, "key - - -", 10).status == 200
+    assert post(created.record, "key - - -", 180009).status == 200
+    assert post(created.record, "key - - -", 180010).status == 404
+    assert post("", "open $sender $key -", std.u64.MAX).status == 400
+}
+
+test "only the two bound participants can reverse once after an answer" {
+    let owner = token("1")
+    let guest = token("2")
+    let a = point("a")
+    let b = point("b")
+    let first = std.text.repeat("X", 15000)
+    let second = std.text.repeat("Y", 15000)
+    let offer = std.text.repeat("U", 15000)
+    let answer = std.text.repeat("V", 15000)
+    let opened = post("", "open $owner $a -", 10)
+    let joined = post(opened.record, "join $guest $b $first", 20)
+    for fields in [
+        "retry $guest - -", "check $owner - -", "reverse $owner - $offer",
+        "next $guest - -", "reply $guest - $answer", "finish $owner - -",
+    ] {
+        let early = post(joined.record, fields, 25)
+        assert early.status == 409 && early.record.is_empty() && early.body.is_empty()
+    }
+    let ready = post(joined.record, "answer $owner - $second", 30)
+    for fields in [
+        "retry $owner - -", "check $guest - -", "reverse $guest - $offer",
+        "next $owner - -", "reply $owner - $answer", "finish $guest - -",
+    ] {
+        let wrong = post(ready.record, fields, 31)
+        assert wrong.status == 404 && wrong.record.is_empty() && wrong.body.is_empty()
+    }
+    assert post(ready.record, "check $owner - -", 32).status == 204
+    assert post(ready.record, "next $guest - -", 33).status == 204
+    assert post(ready.record, "reverse $owner $a $offer", 34).status == 400
+    assert post(ready.record, "reverse $owner - -", 35).status == 400
+    let requested = post(ready.record, "retry $guest - -", 40)
+    assert requested.expires == opened.expires && requested.body == "ok"
+    assert post(requested.record, "retry $guest - -", 41).record.is_empty()
+    assert post(requested.record, "check $owner - -", 42).body == "retry"
+    assert post(requested.record, "take $guest - -", 43).body == second
+    assert post(requested.record, "next $guest - -", 44).status == 204
+    let reversed = post(requested.record, "reverse $owner - $offer", 50)
+    assert reversed.expires == opened.expires && reversed.body == "ok"
+    assert !reversed.record.contains(first) && !reversed.record.contains(second)
+    assert post(reversed.record, "take $guest - -", 51).body == "retry"
+    assert post(reversed.record, "next $guest - -", 52).body == offer
+    assert post(reversed.record, "finish $owner - -", 53).status == 204
+    assert post(reversed.record, "answer $owner - $second", 54).status == 409
+    assert post(reversed.record, "offer $owner - -", 55).status == 409
+    let late = post(reversed.record, "join $guest $b $first", 56)
+    assert late.status == 200 && late.body == "ok" && late.record.is_empty()
+    let other = token("3")
+    assert post(reversed.record, "join $guest $b $offer", 56).status == 409
+    assert post(reversed.record, "join $guest $a $first", 56).status == 409
+    assert post(reversed.record, "join $other $b $first", 56).status == 409
+    assert post(reversed.record, "reply $guest - bad", 57).status == 400
+    let done = post(reversed.record, "reply $guest - $answer", 60)
+    assert done.expires == opened.expires && done.record.len() <= MAX_RECORD
+    assert post(done.record, "finish $owner - -", 61).body == answer
+    assert post(done.record, "next $guest - -", 62).body == offer
+    for fields in ["join $guest $b $first", "retry $guest - -", "reverse $owner - $offer", "reply $guest - $answer"] {
+        let repeated = post(done.record, fields, 63)
+        assert repeated.status == 200 && repeated.body == "ok" && repeated.record.is_empty()
+    }
+    assert post(done.record, "reverse $owner - $first", 64).status == 409
+    assert post(done.record, "reply $guest - $second", 65).status == 409
+    assert post(done.record, "finish $owner - -", opened.expires).status == 404
+    let closed = post(done.record, "close $owner - -", 70)
+    assert closed.expires == opened.expires && !closed.record.contains(offer) && !closed.record.contains(answer)
+    assert !closed.record.contains(digest(first))
+    assert post(closed.record, "next $guest - -", 71).status == 404
+}
+
+test "reject oversized, malformed and plaintext requests without creating rooms" {
+    let sender = token("1")
+    let key = point("a")
+    assert post("", "open $sender $key - extra", 10).status == 400
+    assert post("", "open $sender $key -\n", 10).status == 400
+    assert post("", "open invalid $key -", 10).status == 400
+    assert post("", "join $sender $key v=0", 10).status == 400
+    assert Request.parse(std.text.repeat(" ", MAX_REQUEST + 1)).is_none()
+    assert Request.parse(std.text.repeat("é", 90)).is_none()
+    assert post("", "key - - -", 10).status == 404
+}

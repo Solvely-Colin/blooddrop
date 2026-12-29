@@ -1,0 +1,300 @@
+namespace blooddrop
+
+// A fresh room is opened before printing. The key fragment is never in a
+// request, access log or SDP. A second file advances to an unrelated room.
+priv struct PhoneRoom {
+    priv origin: str
+    priv id: str
+    priv owner: str
+    priv deadline: u64
+}
+
+priv fn phone_locator(ticket: str) -> str {
+    let input = "blooddrop/inbox/room/v1/$ticket"
+    defer std.text.zeroize(mut input)
+    std.enc.hex_32(std.crypto.sha256(input))
+}
+
+priv fn next_ticket(secret: str, ticket: str) -> str {
+    let input = "blooddrop/inbox/next/v1\n$ticket"
+    defer std.text.zeroize(mut input)
+    std.enc.hex_32(std.crypto.hmac_sha256(secret, input))
+}
+
+priv fn new_ticket() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    defer raw.zeroize()
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn phone_request(room: PhoneRoom, op: str, point: str, sealed: str)
+    -> PairResponse needs { http.Client, std.sys.Clock } fails { Failure } {
+    let body = "${room.id} $op ${room.owner} $point $sealed"
+    defer std.text.zeroize(mut body)
+    for i in 0..3 {
+        if now_ms() >= room.deadline { fail Failure.Timeout }
+        let result = try pair_post(room.origin, body, op == "offer")
+        match move result {
+            .Ok(reply) => { if reply.status < 500 { return reply.clone() } },
+            .Err(.Rejected) => fail Failure.Rejected,
+            .Err(_) => (),
+        }
+        if i < 2 { std.sys.Clock.sleep(std.time.nanos(250000000)) }
+    }
+    fail Failure.Timeout
+}
+
+// A lost room or an offer arriving after the deadline is not evidence
+// that the invitation went unused. Only renew after an idle lease.
+priv fn waiting_offer(reply: PairResponse, now: u64, deadline: u64) -> Option<str> fails { Failure } {
+    if reply.status == 200 && now < deadline { return .Some(reply.body.clone()) }
+    if reply.status == 204 || (reply.status == 404 && now >= deadline) { return .None }
+    fail Failure.Timeout
+}
+
+priv fn phone_wait(room: PhoneRoom) -> Option<str> needs { http.Client, std.sys.Clock } fails { Failure } {
+    while now_ms() < room.deadline {
+        let reply = phone_request(room, "offer", "-", "-")?
+        let now = now_ms()
+        let offer = waiting_offer(reply, now, room.deadline)?
+        if offer.is_some() || now >= room.deadline { return move offer }
+        // Workers support a 20s wait. A community hub can answer immediately.
+        std.sys.Clock.sleep(std.time.nanos(750000000))
+    }
+    .None
+}
+
+priv fn print_phone_qr(origin: str, ticket: str, known: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let suffix = if known.is_empty() { "" } else { std.text.join([".", known[0..16].clone()], "") }
+    let link = "$origin/inbox/#v1.$ticket$suffix"
+    defer std.text.zeroize(mut link)
+    let .Ok(code) = try qr.terminal(link) else { fail Failure.Address }
+    defer std.text.zeroize(mut code)
+    if known.is_empty() {
+        std.sys.Stdio.write_out("Scan with your phone camera to enroll this device and send. Keep this QR private.\n")?
+    } else {
+        std.sys.Stdio.write_out("Scan with the enrolled phone in the same browser.\n")?
+    }
+    std.sys.Stdio.write_out("Open only $origin · valid for three minutes · Ctrl+C to stop\n")?
+    std.sys.Stdio.write_out(code)?
+}
+
+// Once a label has an owner, scanning a fresh QR alone is insufficient.
+// Never rotate a key because a browser lost storage or sent a bad proof.
+priv fn known_phone(root: str, label: str) -> str
+    needs { std.os.Libc } fails { Failure, std.os.Errno } {
+    let dir = trust_directory(root)?
+    defer dir.close_quiet()
+    if !trust_labels(dir)?.contains(label) { return "" }
+    let secret = read_device(dir, label)?
+    defer std.text.zeroize(mut secret)
+    device_id(secret)
+}
+
+priv struct PhoneSession {
+    priv label: str
+    priv device: str
+    priv ticket: str
+}
+
+priv fn phone_exchange(config: InboxConfig, mut phone: PhoneSession, room: PhoneRoom,
+    keys: PairKeys, payload: str, answer: webrtc.sdp.Description) -> DeviceOffer
+    needs { std.os.Libc, std.sys.Random, http.Client, std.sys.Clock }
+    fails { Failure, std.os.Errno, webrtc.sdp.Error } {
+    let .Ok(parts) = try payload.split_once(" ") else { fail Failure.Rejected }
+    let text = inbox_unseal(keys, parts.before, phone.ticket, parts.after)?
+    let .Ok(hello) = try std.json.decode<DeviceOffer>(text) else { fail Failure.Rejected }
+    let enrolling = phone.device.is_empty()
+    let secret = if enrolling {
+        inbox_device_key(keys, parts.before, phone.ticket)?
+    } else {
+        if hello.device != phone.device { fail Failure.Rejected }
+        trusted_device(config.state, phone.device) ?? fail Failure.Rejected
+    }
+    defer std.text.zeroize(mut secret)
+    if !authorized_offer(hello, room.id, secret) { fail Failure.Rejected }
+    let offer = webrtc.sdp.parse(hello.offer)?
+    let _ = answer.role(offer)?
+    require_direct(offer)?
+    if offer.send_limit(1024) < 256 { fail Failure.Rejected }
+    let sdp = answer.text()?
+    let reply = DeviceAnswer { answer: sdp.clone(), proof: answer_mac(secret, hello, sdp) }
+    let sealed = inbox_seal(keys, parts.before, phone.ticket, std.json.encode(reply))?
+    if now_ms() >= room.deadline { fail Failure.Timeout }
+    if enrolling {
+        enroll_device(config.state, phone.label, secret)?
+        phone.device = hello.device.clone()
+    }
+    let ready = phone_request(room, "answer", "-", sealed)?
+    if ready.status != 200 || ready.body != "ok" { fail Failure.Timeout }
+    let next = next_ticket(secret, phone.ticket)
+    std.text.zeroize(mut phone.ticket)
+    phone.ticket = move next
+    move hello
+}
+
+// A host may have an isolated VM bridge, a VPN and a LAN. One wildcard
+// socket lets the kernel route replies through the interface that can
+// actually reach the peer. Keep loopback and explicit binds single-homed.
+priv fn phone_candidates(mut answer: webrtc.sdp.Description, local: std.sys.SocketAddr, addresses: [std.sys.Ipv4Addr]) {
+    for ip in addresses {
+        if answer.candidates.len() >= 8 { break }
+        if !private_ip(ip) && !public_ip(ip) && ip.bits() >> 22 != 0x191 { continue }
+        let address = std.sys.SocketAddr.v4(ip, local.port())
+        let seen = for item in answer.candidates {
+            if item.address is .Numeric(old) && old == address { break true }
+        } else { false }
+        if seen { continue }
+        let index = answer.candidates.len()
+        let host = ice.Candidate.new(address, .Host, (65535 - index).to_u16())
+        // Foundations 1 and 2 belong to direct_answer and reflexive.
+        let foundation = index + 2
+        answer.candidates.push(webrtc.sdp.Candidate {
+            foundation: "$foundation", priority: host.priority, kind: .Host, address: .Numeric(address),
+        })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PhoneResult {
+    Idle
+    Sent
+    Interrupted
+}
+
+priv fn receive_phone(config: InboxConfig, mut phone: PhoneSession, display: bool) -> PhoneResult
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs,
+        std.sys.Dns, dtls.openssl.Sys, http.Client }
+    fails { Failure, std.sys.IoError, std.os.Errno, dtls.openssl.Error, webrtc.sdp.Error,
+        webrtc.data.Error, ice.Error, stun.Error, sctp.Error } {
+    let keys = inbox_keys()?
+    defer PairKeys.wipe(move keys)
+    let room = PhoneRoom { origin: config.origin.clone(), id: phone_locator(phone.ticket),
+        owner: new_ticket()?, deadline: now_ms() + blooddrop.rooms.TTL_MS }
+    defer std.text.zeroize(mut room.owner)
+    let opened = phone_request(room, "open", keys.point, "-")?
+    if opened.status != 200 || opened.body != "ok" { fail Failure.Timeout }
+    if display { print_phone_qr(config.origin, phone.ticket, phone.device)? }
+    let .Some(payload) = phone_wait(room)? else { return .Idle }
+    std.sys.Stdio.write_out("Pairing request received. Gathering direct routes.\n")?
+    // Gather only when a sender has joined. Keep this same ephemeral UDP
+    // socket for STUN, connectivity checks, DTLS and the entire file.
+    let bind = if config.automatic { std.sys.Ipv4Addr.UNSPECIFIED } else { config.address }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.v4(bind, 0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let address = std.sys.SocketAddr.v4(config.address, std.sys.Net.local_port(fd)?)
+    let host = ice.Candidate.new(address, .Host, 65535)
+    let session = dtls.openssl.Session.new(1280)?
+    defer dtls.openssl.Session.close(move session)
+    let answer = direct_answer(host, session.fingerprint())?
+    answer.max_message_size = 16384
+    if config.automatic { phone_candidates(mut answer, address, std.sys.Net.local_addrs()?.view_of()) }
+    if config.discovery && discover(fd) is .Some(mapped) && mapped != address {
+        answer.candidates.push(reflexive(mapped))
+    }
+    let enrolling = phone.device.is_empty()
+    errdefer {
+        if enrolling && !phone.device.is_empty() {
+            std.sys.Stdio.eprintln("The new device is enrolled. If its browser lost the key, check devices and revoke that label before pairing again.")
+        }
+    }
+    let hello = phone_exchange(config, mut phone, room, keys, payload, answer)?
+    std.sys.Stdio.write_out("Pairing answer posted. Checking the direct connection.\n")?
+    // Only a verified offer and posted answer advance the shared ticket.
+    // Signaling errors, refusals, explicit stops and storage failures end it.
+    try {
+        inbox_session(config, host, fd, mut session, answer, hello)?
+        PhoneResult.Sent
+    } catch {
+        Failure.Timeout | Failure.Disconnected | ice.Error.Expired | sctp.Error.TimedOut => {
+            inbox_authorize(config.state, phone.device)?
+            PhoneResult.Interrupted
+        },
+        other => fail other,
+    }
+}
+
+priv fn phone_pair(move config: InboxConfig, origin: str, label: str) -> u8
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs,
+        std.sys.Dns, std.sys.Env, dtls.openssl.Sys, http.Client }
+    fails { Failure, std.sys.IoError, std.os.Errno } {
+    if !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Run pair in a private terminal. For Docker, allocate a TTY with -it.")
+        return 2
+    }
+    if !pair_origin(origin) || origin.len() + 92 > 134 {
+        std.sys.Stdio.eprintln("Choose an exact HTTPS pairing origin with a short hostname.")
+        return 2
+    }
+    inbox_roots(config)?
+    if !pair_ready(origin) {
+        std.sys.Stdio.eprintln("Inbox pairing is not available at this address. No QR was issued. Check the companion site or use serve.")
+        return 1
+    }
+    let local = origin.starts_with("http://127.0.0.1:")
+    let explicit = std.sys.Env.var("BLOOD_INBOX_ADDRESS") ?? ""
+    config.address = if local && explicit == "127.0.0.1" { std.sys.Ipv4Addr.LOCALHOST }
+        else { interface_ip(.Internet, explicit)? }
+    config.origin = origin.clone()
+    config.discovery = !local
+    config.automatic = explicit.is_empty()
+    let phone = PhoneSession { label: label.clone(), device: known_phone(config.state, label)?, ticket: new_ticket()? }
+    defer std.text.zeroize(mut phone.ticket)
+    let waiting = FIRST_SCAN
+    loop {
+        let next = try {
+            let result = receive_phone(config, mut phone, waiting is .Scan)?
+            phone_next(waiting, result)?
+        } catch {
+            Failure.Timeout => { std.sys.Stdio.eprintln("Session timed out. Run pair again for a fresh QR code."); return 1 },
+            Failure.Rejected => { std.sys.Stdio.eprintln("Pairing refused. Use the enrolled browser or pair a different label."); return 1 },
+            Failure.File => { std.sys.Stdio.eprintln("The inbox could not save the file. Check storage and name conflicts."); return 1 },
+            other => { std.sys.Stdio.eprintln("No verified transfer. Run pair again, preferably on the same Wi-Fi. No relay was used."); return 1 },
+        }
+        let .Some(step) = next else {
+            std.sys.Stdio.write_out("Pairing session finished.\n")?
+            return 0
+        }
+        waiting = step
+        match waiting {
+            .Scan => {
+                if known_phone(config.state, phone.label)? != phone.device {
+                    std.sys.Stdio.eprintln("Device enrollment changed. Run pair again.")
+                    return 1
+                }
+                std.text.zeroize(mut phone.ticket)
+                phone.ticket = new_ticket()?
+                std.sys.Stdio.write_out("The previous QR code expired. Scan only the newest code below within three minutes.\n")?
+            },
+            .More => std.sys.Stdio.write_out("Send another file from this tab within three minutes, or press Ctrl+C to finish.\n")?,
+            .Retry => std.sys.Stdio.write_out("Connection interrupted. Keep the phone tab open for one reconnect attempt.\n")?,
+        }
+    }
+}
+
+// Only the initial invitation has a renewal budget. After an accepted
+// offer both peers already have a continuation ticket for the same tab.
+@derive(Copy)
+priv enum PhoneWait { Scan { renewals: u8 }, More, Retry }
+
+priv const FIRST_SCAN: PhoneWait = .Scan { renewals: 2 }
+
+priv fn phone_next(waiting: PhoneWait, result: PhoneResult) -> Option<PhoneWait> fails { Failure } {
+    match result {
+        .Idle => match waiting {
+            .Scan { renewals } => {
+                if renewals == 0 { fail Failure.Timeout }
+                .Some(.Scan { renewals: renewals - 1 })
+            },
+            .More => .None,
+            .Retry => fail Failure.Timeout,
+        },
+        .Sent => .Some(.More),
+        .Interrupted => {
+            if waiting is .Retry { fail Failure.Transfer }
+            .Some(.Retry)
+        },
+    }
+}

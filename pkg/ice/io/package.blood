@@ -1,0 +1,5 @@
+Package {
+    name: "ice.io"
+    caps: [.Net, .Random]
+    deps: [Dep { name: "ice" }, Dep { name: "stun" }]
+}

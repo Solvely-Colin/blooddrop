@@ -1,0 +1,85 @@
+namespace blooddrop
+
+test "inbox uses direct paths, exact HTTPS proxy origin and explicit per-file limit" {
+    let local = inbox_config(["serve"], "/state", "/incoming", "9007199254740991")?
+    assert local.address == std.sys.Ipv4Addr.LOCALHOST && local.maximum == MAX_EXACT_OFFSET
+    let lan = inbox_config(["serve", "192.168.1.4", "https://media.example.test"], "/state", "/incoming", "4294967297")?
+    assert lan.maximum == 4294967297
+    assert inbox_origin(INBOX_LOCAL, "http://127.0.0.1:8787", "")
+    assert inbox_origin(INBOX_LOCAL, lan.origin, lan.origin)
+    assert inbox_origin("media.example.test", lan.origin, lan.origin)
+    assert !inbox_origin("other.example.test", lan.origin, lan.origin)
+    assert !inbox_origin(INBOX_LOCAL, "https://other.example.test", lan.origin)
+    assert !inbox_origin(INBOX_LOCAL, "", "")
+    assert (try inbox_config(["serve", "192.168.1.4"], "/state", "/incoming", "1")) is .Err(_)
+    assert (try inbox_config(["serve", "0.0.0.0", "https://media.example.test"], "/s", "/i", "1")) is .Err(_)
+    assert (try inbox_config(["serve", "192.168.1.4", "http://media.example.test"], "/s", "/i", "1")) is .Err(_)
+    assert (try inbox_config(["serve"], "/state", "/state", "1")) is .Err(_)
+    for bad in ["0", "-1", "1.5", "9007199254740992", ""] {
+        assert (try inbox_config(["serve"], "/s", "/i", bad)) is .Err(_)
+    }
+}
+
+test "inbox metadata never accepts a path or trusts an unbounded length" {
+    let hash = std.text.repeat("a", 64)
+    let src = std.json.encode(InboxOffer { name: "film.mkv", size: 17, digest: hash.clone() })
+    assert inbox_offer(src, 17)?.name == "film.mkv"
+    assert (try inbox_offer(src, 16)) is .Err(_)
+    for bad in [src.replace("film.mkv", "../film.mkv"), src.replace("film.mkv", "a/b"),
+        src.replace("film.mkv", ".part"), src.replace(hash, "invalid"), src.replace("{", "{\"extra\":true,"),
+        src.replace("{", "{\"size\":4,"), src.replace("17", "-17")] {
+        assert (try inbox_offer(bad, MAX_EXACT_OFFSET)) is .Err(_)
+    }
+}
+
+test "inbox challenges expire and the first accepted offer consumes its slot" {
+    provide { std.sys.Random.Live, std.os.Libc } {
+        let gate = InboxGate.new()
+        assert inbox_response(mut gate, 2, b"{}", 0).status == 409
+        assert inbox_response(mut gate, 1, b"[]", 0).status == 400
+        assert inbox_response(mut gate, 1, b"{}", 0).status == 200
+        let first = gate.challenge.clone()
+        assert digest_text(first)
+        assert inbox_response(mut gate, 1, b"{}", 119999).status == 200
+        assert first == gate.challenge
+        let candidate = DeviceOffer { device: first.clone(), challenge: first.clone(), proof: first.clone(), offer: "v=0" }
+        let request = std.json.encode(candidate)
+        assert inbox_response(mut gate, 2, request, 1000).status == 202
+        assert inbox_response(mut gate, 2, request, 1001).status == 202
+        assert inbox_response(mut gate, 2, request.replace("v=0", "v=1"), 1001).status == 409
+        assert !approve_pending(mut gate, 1002)
+        assert inbox_response(mut gate, 2, request, 1003).status == 403
+        gate.attempts = 60
+        assert inbox_response(mut gate, 2, request, 119999).status == 429
+        assert inbox_response(mut gate, 2, b"{}", 120000).status == 409
+        assert inbox_response(mut gate, 1, b"{}", 120000).status == 200
+        assert gate.challenge != first && gate.attempts == 0
+        let key = std.text.repeat("f", 64)
+        let offer = "v=0\r\n"
+        let hello = DeviceOffer { device: device_id(key), challenge: first.clone(),
+            proof: offer_mac(key, first, offer), offer: offer.clone() }
+        assert authorized_offer(hello, first, key)
+        assert !authorized_offer(hello, gate.challenge, key)
+        assert !authorized_offer(hello, first, std.text.repeat("e", 64))
+        gate.pending = .Some(move hello)
+        assert inbox_response(mut gate, 1, b"{}", 120001).status == 409
+        assert inbox_response(mut gate, 2, b"{}", 120001).status == 409
+    }
+}
+
+test "inbox sender shares browser flow and keeps file data off HTTP" {
+    let page = inbox_page()
+    assert blooddrop.signal.page_policy(page).is_some()
+    for part in ["blooddrop.inbox.v1", "iceServers:[]", "/api/inbox/", "flow.allowance(", "flow.ack(",
+        "channel.send(windowData.", "verify('HMAC'", "SHA-256", "resum"] {
+        assert page.contains(part)
+    }
+    for forbidden in ["/*SEND_WINDOW*/", "FLOW_BINARY", "/*HEX*/", "/*HASH_PROVIDER*/", "/*BROWSER_ENGINE*/",
+        "/*FILE_SCAN*/", "turn:", "turns:", "stun:", "/api/pro/", "checkout.stripe.com", "localStorage.",
+        "blooddrop.app", "FormData(", "XMLHttpRequest", "<script src="] {
+        assert !page.contains(forbidden)
+    }
+    assert std.text.count(page, "fetch(") == 1
+    assert page.contains("['sign','verify']")
+    assert page.contains("hash:'SHA-256'},false")
+}

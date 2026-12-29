@@ -1,0 +1,210 @@
+diff --git a/compiler/drive/packages/catalog_data.blood b/compiler/drive/packages/catalog_data.blood
+index dd8bb747c83c721257d09b16d1c3bab91f7806a0..e8e5850b5242112177bc727ebe13c466daac2c44 100644
+--- a/compiler/drive/packages/catalog_data.blood
++++ b/compiler/drive/packages/catalog_data.blood
+@@ -23,9 +23,9 @@ priv struct PkgCatalogEntry {
+     priv ffi: CatalogFfi,
+ }
+ 
+ /// Public first-party packages in `pkg/README.md` category and row order.
+-priv const PKG_CATALOG: [PkgCatalogEntry; 118] = [
++priv const PKG_CATALOG: [PkgCatalogEntry; 128] = [
+     PkgCatalogEntry { name: r#"arrow"#, category: r#"Data formats"#, summary: r#"Apache Arrow arrays, record batches, compute kernels and IPC files"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"cbor"#, category: r#"Data formats"#, summary: r#"CBOR encoding and decoding"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"config"#, category: r#"Data formats"#, summary: r#"settings from `.env` (dotenv) and TOML, secrets kept out of errors"#, caps: r#"Env,Fs"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"csv"#, category: r#"Data formats"#, summary: r#"CSV and TSV reading and writing"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+@@ -37,8 +37,9 @@ priv const PKG_CATALOG: [PkgCatalogEntry; 118] = [
+     PkgCatalogEntry { name: r#"parquet"#, category: r#"Data formats"#, summary: r#"reads Apache Parquet files"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"pdf"#, category: r#"Data formats"#, summary: r#"reads, splits and merges PDFs, and extracts raw text"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"proto"#, category: r#"Data formats"#, summary: r#"Protobuf encoding, decoding and code generation"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"proto.gen"#, category: r#"Data formats"#, summary: r#"Protobuf encoding, decoding and code generation"#, caps: r#""#, early: false, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"qr"#, category: r#"Data formats"#, summary: r#"terminal QR codes"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"semver"#, category: r#"Data formats"#, summary: r#"semantic versions and version requirements"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"toml"#, category: r#"Data formats"#, summary: r#"parses, edits and formats TOML, keeping comments"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"xml"#, category: r#"Data formats"#, summary: r#"scans XML 1.0 a chunk at a time"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"yaml"#, category: r#"Data formats"#, summary: r#"parses and writes YAML 1.2.2"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+@@ -55,20 +56,29 @@ priv const PKG_CATALOG: [PkgCatalogEntry; 118] = [
+     PkgCatalogEntry { name: r#"redis"#, category: r#"Databases"#, summary: r#"a Redis client"#, caps: r#"Clock,Fs,Net,Random"#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"sql"#, category: r#"Databases"#, summary: r#"one interface for SQL databases, on `bsqlite` or `pg`"#, caps: r#"Clock"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"sql.sqlite"#, category: r#"Databases"#, summary: r#"one interface for SQL databases, on `bsqlite` or `pg`"#, caps: r#"Clock,Fs,Stdio"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"sql.pg"#, category: r#"Databases"#, summary: r#"one interface for SQL databases, on `bsqlite` or `pg`"#, caps: r#"Clock,Fs,Net,Random"#, early: false, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"dtls"#, category: r#"Networking"#, summary: r#"pinned DTLS 1.2"#, caps: r#""#, early: true, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"dtls.openssl"#, category: r#"Networking"#, summary: r#"pinned DTLS 1.2"#, caps: r#"Clock,Random"#, early: true, external: true, ffi: .Own },
+     PkgCatalogEntry { name: r#"grpc"#, category: r#"Networking"#, summary: r#"gRPC clients and servers"#, caps: r#"Clock,Fs,Net,Process,Random,Scheduler"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"http"#, category: r#"Networking"#, summary: r#"HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets"#, caps: r#"Clock,Fs,Net,Process,Random,Scheduler"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"http.h3"#, category: r#"Networking"#, summary: r#"HTTP/3 over `quic`"#, caps: r#"Clock,Fs,Net,Process,Random,Scheduler"#, early: true, external: true, ffi: .ViaDep },
+     PkgCatalogEntry { name: r#"http.tls"#, category: r#"Networking"#, summary: r#"HTTPS for `http` clients"#, caps: r#"Clock,Fs,Net,Process,Random,Scheduler"#, early: false, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"ice"#, category: r#"Networking"#, summary: r#"ICE over UDP"#, caps: r#""#, early: true, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"ice.io"#, category: r#"Networking"#, summary: r#"ICE over UDP"#, caps: r#"Net,Random"#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"jsonrpc"#, category: r#"Networking"#, summary: r#"JSON-RPC 2.0 messages, clients and servers"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"jwt"#, category: r#"Networking"#, summary: r#"signs and verifies JSON Web Tokens"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"mcp"#, category: r#"Networking"#, summary: r#"MCP server and stdio"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"mcp.stdio"#, category: r#"Networking"#, summary: r#"MCP server and stdio"#, caps: r#"Stdio"#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"quic"#, category: r#"Networking"#, summary: r#"QUIC through ngtcp2 and OpenSSL"#, caps: r#"Clock,Fs,Net"#, early: true, external: true, ffi: .Own },
++    PkgCatalogEntry { name: r#"sctp"#, category: r#"Networking"#, summary: r#"SCTP subset"#, caps: r#""#, early: true, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"stun"#, category: r#"Networking"#, summary: r#"STUN binding"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"tls"#, category: r#"Networking"#, summary: r#"TLS 1.3 and certificate checks; only `tls.io` uses sockets"#, caps: r#"Fs"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"tls.io"#, category: r#"Networking"#, summary: r#"TLS 1.3 and certificate checks; only `tls.io` uses sockets"#, caps: r#"Fs,Net"#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"tls.openssl"#, category: r#"Networking"#, summary: r#"Linux OpenSSL 3 `tls.Tls`"#, caps: r#"Fs,Random"#, early: true, external: true, ffi: .Own },
++    PkgCatalogEntry { name: r#"webrtc.data"#, category: r#"Networking"#, summary: r#"data channels"#, caps: r#""#, early: true, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"webrtc.dcep"#, category: r#"Networking"#, summary: r#"data channels"#, caps: r#""#, early: true, external: true, ffi: .Absent },
++    PkgCatalogEntry { name: r#"webrtc.sdp"#, category: r#"Networking"#, summary: r#"data channel SDP"#, caps: r#""#, early: true, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"ansi"#, category: r#"Text and search"#, summary: r#"finds terminal control sequences in text"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"diff"#, category: r#"Text and search"#, summary: r#"diffs, patches and three-way merges"#, caps: r#""#, early: false, external: true, ffi: .Own },
+     PkgCatalogEntry { name: r#"fuzzy"#, category: r#"Text and search"#, summary: r#"scored fuzzy matching for pickers"#, caps: r#""#, early: false, external: true, ffi: .Absent },
+     PkgCatalogEntry { name: r#"grammar"#, category: r#"Text and search"#, summary: r#"constrains model output to a JSON Schema, regex or EBNF grammar"#, caps: r#""#, early: false, external: true, ffi: .Own },
+diff --git a/compiler/drive/packages/search_tests.blood b/compiler/drive/packages/search_tests.blood
+index 63ab6254b421db7c99de65410066b1ed535723b3..d9761616d92ba0691f8387f184484f8f1cbc1d12 100644
+--- a/compiler/drive/packages/search_tests.blood
++++ b/compiler/drive/packages/search_tests.blood
+@@ -91,9 +91,10 @@ test "pkg search runs offline without a workspace, ranks matches, and formats te
+         assert time_pos < color_pos
+         // Duplicate tokens do not demote exact/prefix matches below substring matches.
+         assert pkg_search_tokens("  TLS  http tls  SQL http ") == ["tls", "http", "sql"]
+         assert pkg_search_names(exec_pkg_search("tls tls", .Compact).text)
+-            == ["tls", "tls.io", "tls.openssl", "http.tls"]
++            == ["tls", "tls.io", "tls.openssl", "dtls", "dtls.openssl", "http.tls"]
++        assert pkg_search_names(exec_pkg_search("dtls", .Compact).text) == ["dtls", "dtls.openssl"]
+         let probe = PkgCatalogEntry { name: "sql.pg", category: "Data", summary: "driver", caps: "", early: false, external: true, ffi: .Absent }
+         assert pkg_search_rank(probe, ["sql.pg"], "sql.pg") is .Some(0u8)
+         assert pkg_search_rank(probe, ["sql"], "sql") is .Some(1u8)
+         assert pkg_search_rank(probe, ["pg"], "pg") is .Some(2u8)
+diff --git a/docs/guide/packages.md b/docs/guide/packages.md
+index 905c113622be8e630523ace4212e440812ada24a..305f34d317afdda47b94043c6c42ffb7f095eb41 100644
+--- a/docs/guide/packages.md
++++ b/docs/guide/packages.md
+@@ -38,18 +38,18 @@ Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such
+ ```blood
+ Workspace { members: ["app", "pkg/*"] }
+ ```
+ 
+-`members` is required (`pkg/*` is one level, `pkg/**` all). Optional: `grants`, `toolchain` (below), `default` (no effect yet). Commands cover every member unless you name what to check or test. Start with `blood new [PATH]` (`--lib`, `--workspace`), then `blood check && blood test && blood build app.main -o ./demo` (Clang 16+).
++`members` is required. `pkg/*` covers one level, `pkg/**` all levels. Optional fields are `grants`, `toolchain` and `default` (unused). Checks and tests cover all members unless scoped. Start with `blood new [PATH]` (`--lib`, `--workspace`), then `blood check && blood test && blood build app.main -o ./demo` (Clang 16+).
+ 
+-Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Without `batches`, test files get their own batch, skipped by builds. With it, add `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }`. The first matching batch claims a file. In a workspace, paths start at its root (`pkg/app/*.blood`), else at the package. Here `*` matches in subfolders too, and a folder name covers its contents.
++Use sibling `foo_tests.blood` files. `*_spec.blood`, `tests.blood` and inline tests also work. Builds skip the implicit test batch. With `batches`, add `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }`. First match wins. Paths start at the workspace root (`pkg/app/*.blood`) or standalone package. `*` crosses subfolders. A folder includes its contents.
+ 
+ ## `blood pkg`
+ 
+ ```sh
+-blood pkg add csv                      # one of Blood's own packages
+-blood pkg add github:owner/repo@v1.0.0 # a Git tag or 40/64-hex SHA
+-blood pkg add ../local-lib             # a workspace member
++blood pkg add csv # first-party
++blood pkg add github:owner/repo@v1.0.0 # tag or 40/64-hex SHA
++blood pkg add ../local-lib # workspace member
+ blood pkg remove NAME [--test] [--dry-run] # prunes grants
+ blood pkg update [NAME] [--dry-run] [--offline]
+ blood pkg lock [--offline]
+ blood pkg fetch [--offline]
+@@ -58,21 +58,21 @@ blood pkg info NAME
+ ```
+ 
+ `add` also takes `--name`, `--test`, `--path`, `--hash`, `--caps`, `--allow-ffi`, `--allow-callback IDENT`, `--dry-run` and `--offline`; a Git URL takes one of `--tag`, `--branch` or `--rev`.
+ 
+-`.Blood` uses the release tag, so `csv@ref`, `--tag`, `--branch` and `--rev` are refused. Between releases, a source build may keep the last version while `std` changes. To match it, pin each direct dep to its full lowercase commit SHA: set `http`'s `source` to `.Git { url: "https://github.com/anomalyco/blood.git", rev: "SHA", path: "pkg/http" }`, keep `caps` and `grants`, then run `blood pkg lock`. Workspace siblings follow that commit.
++`.Blood` uses the release tag and rejects `csv@ref`, `--tag`, `--branch` and `--rev`. Between releases, `std` can change without a version bump. Pin each direct dependency to the full lowercase commit SHA via `.Git { url: "https://github.com/anomalyco/blood.git", rev: "SHA", path: "pkg/http" }`. Keep `caps` and `grants`, then run `blood pkg lock`. Workspace siblings follow.
+ 
+-**Publishing:** no central registry. Run `blood new mylib --lib`, push to Git and tag (`git tag v0.1.0 && git push --tags`). Others add `github:owner/mylib@v0.1.0` (`--path` for a subfolder). Put programs like examples in their own workspace member. A `main` in the library package needs its access granted wherever fetched, and one providing a host layer like `std.tasks.PoolTasks` is refused there.
++**Publishing.** No central registry. Create a library with `blood new mylib --lib`, push to Git and tag it. Consumers add `github:owner/mylib@v0.1.0` (`--path` for subfolders). Keep examples in separate members. A library `main` needs grants wherever fetched. Host layers such as `std.tasks.PoolTasks` are refused there.
+ 
+ ## Compiler version
+ 
+ `toolchain: "X.Y.Z"` pins the compiler (no `v`; if too old, the error names the oldest allowed). Put it in `workspace.blood`, or standalone `package.blood`. `blood` checks your folder and parents, switches before loading, and asks before downloading a missing one.
+ 
+ ```sh
+-blood toolchain use X.Y.Z      # write the pin
+-blood toolchain install X.Y.Z  # download a version
+-blood toolchain default X.Y.Z  # point ~/.blood/bin/blood at an installed version
+-blood toolchain list           # * marks the version you're running
++blood toolchain use X.Y.Z # pin
++blood toolchain install X.Y.Z # download
++blood toolchain default X.Y.Z # select installed default
++blood toolchain list # * marks active version
+ ```
+ 
+ `BLOOD_TOOLCHAIN=X.Y.Z` overrides the pin; `BLOOD_TOOLCHAIN=local` ignores it. `BLOOD_TOOLCHAIN_AUTO=1` skips asking, even with no terminal. Otherwise it fails without a terminal, in CI, or under agents; `=0`, `BLOOD_OFFLINE=1`, `--offline` and `--frozen` always refuse. Downloads and `default` don't work on Windows yet: [install each version yourself](../releasing.md#use-a-release-in-another-repository).
+ 
+diff --git a/pkg/README.md b/pkg/README.md
+index d13ec91440f3745c5ceb75f8392b3bacb2a39e83..b78a27192543db99143d722ab9bdf3eeffbd11fb 100644
+--- a/pkg/README.md
++++ b/pkg/README.md
+@@ -17,8 +17,9 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
+ - `msgpack` (early): MessagePack encoding and decoding
+ - `parquet` (early): reads Apache Parquet files
+ - `pdf`: reads, splits and merges PDFs, and extracts raw text
+ - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
++- `qr` (early): terminal QR codes
+ - `semver` (early): semantic versions and version requirements
+ - `toml`: parses, edits and formats TOML, keeping comments
+ - `xml`: scans XML 1.0 a chunk at a time
+ - `yaml` (early): parses and writes YAML 1.2.2
+@@ -43,18 +44,24 @@ Gzip, Deflate and Zstandard are in `std.compress`.
+ - `sql`, `sql.sqlite`, `sql.pg`: one interface for SQL databases, on `bsqlite` or `pg`
+ 
+ ## Networking
+ 
++- `dtls`, `dtls.openssl` (early): pinned DTLS 1.2
+ - `grpc`: gRPC clients and servers
+ - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
+ - `http.h3` (early): HTTP/3 over `quic`
+ - `http.tls`: HTTPS for `http` clients
++- `ice`, `ice.io` (early): ICE over UDP
+ - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
+ - `jwt` (early): signs and verifies JSON Web Tokens
+ - `mcp`, `mcp.stdio` (early): MCP server and stdio
+ - `quic` (early): QUIC through ngtcp2 and OpenSSL
++- `sctp` (early): SCTP subset
++- `stun` (early): STUN binding
+ - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
+ - `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
++- `webrtc.data`, `webrtc.dcep` (early): data channels
++- `webrtc.sdp` (early): data channel SDP
+ 
+ ## Text and search
+ 
+ - `ansi`: finds terminal control sequences in text
+diff --git a/skills/blood/references/packages.md b/skills/blood/references/packages.md
+index db76d29246627a9fe0e4f83a031d0eba2827130c..75c7c42726447c9f6d1d1fb4a67c7103201221ab 100644
+--- a/skills/blood/references/packages.md
++++ b/skills/blood/references/packages.md
+@@ -46,8 +46,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI
+ | `parquet` (early) | reads Apache Parquet files | pure |
+ | `pdf` | reads, splits and merges PDFs, and extracts raw text | pure |
+ | `proto` | Protobuf encoding, decoding and code generation | pure |
+ | `proto.gen` | Protobuf encoding, decoding and code generation | pure |
++| `qr` (early) | terminal QR codes | pure |
+ | `semver` (early) | semantic versions and version requirements | pure |
+ | `toml` | parses, edits and formats TOML, keeping comments | pure |
+ | `xml` | scans XML 1.0 a chunk at a time | pure |
+ | `yaml` (early) | parses and writes YAML 1.2.2 | pure |
+@@ -79,20 +80,29 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI
+ ## Networking
+ 
+ | Package | Purpose | Authority |
+ |---|---|---|
++| `dtls` (early) | pinned DTLS 1.2 | pure |
++| `dtls.openssl` (early) | pinned DTLS 1.2 | `Clock`, `Random`, `ffi` |
+ | `grpc` | gRPC clients and servers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+ | `http` | HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+ | `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` (via dep) |
+ | `http.tls` | HTTPS for `http` clients | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
++| `ice` (early) | ICE over UDP | pure |
++| `ice.io` (early) | ICE over UDP | `Net`, `Random` |
+ | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
+ | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
+ | `mcp` (early) | MCP server and stdio | pure |
+ | `mcp.stdio` (early) | MCP server and stdio | `Stdio` |
+ | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
++| `sctp` (early) | SCTP subset | pure |
++| `stun` (early) | STUN binding | pure |
+ | `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets | `Fs` |
+ | `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
+ | `tls.openssl` (early) | Linux OpenSSL 3 `tls.Tls` | `Fs`, `Random`, `ffi` |
++| `webrtc.data` (early) | data channels | pure |
++| `webrtc.dcep` (early) | data channels | pure |
++| `webrtc.sdp` (early) | data channel SDP | pure |
+ 
+ ## Text and search
+ 
+ | Package | Purpose | Authority |

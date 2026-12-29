@@ -1,0 +1,59 @@
+namespace sctp
+
+@derive(Copy)
+priv struct Discovery {
+    priv nonce: u64 = 0
+    priv lower: u64
+    priv upper: u64
+    priv candidate: u64 = 0
+    priv attempts: u64 = 0
+    priv due: u64 = 0
+}
+
+/// Start with a known usable SCTP budget and a fresh, caller-provided nonce.
+/// The lower layer must prevent IP fragmentation for the duration of probing.
+pub fn Association.discover_mtu(mut a: Association, base: u64, nonce: u64, now: u64) fails { Error } {
+    if base < 256 || base > a.config.mtu || base % 4 != 0 || nonce == 0 { fail .InvalidConfig }
+    if a.state != .Established { fail .Closing }
+    if a.tx.queued != 0 { fail .WouldBlock }
+    tick(mut a, now)?
+    a.discovery = Discovery { lower: base, upper: a.config.mtu, nonce: nonce, due: now }
+    a.tx.payload = base - overhead(a.config)
+}
+
+pub fn Association.path_mtu(a: Association) -> u64 { a.discovery.lower }
+pub fn Association.is_probing(a: Association) -> bool { a.discovery.lower < a.discovery.upper }
+
+priv fn probe(mut a: Association, now: u64) -> bool {
+    if now < a.discovery.due || a.state != .Established { return false }
+    if a.discovery.attempts >= 3 {
+        a.discovery.upper = a.discovery.candidate - 4
+        a.discovery.attempts = 0
+    }
+    if !a.is_probing() { return false }
+    let size = ((a.discovery.upper + a.discovery.lower + 4) / 8) * 4
+    a.discovery.candidate = size
+    a.discovery.attempts += 1
+    a.discovery.due = now + a.tx.timeout
+    header(mut a.control, a.config.local.port, a.config.peer.port, a.config.peer.tag)
+    a.control.push_u32_be(0x04000014)
+    a.control.push_u32_be(0x00010010)
+    a.control.push_u64_be(a.discovery.nonce)
+    a.control.push_u32_be(size.to_u32())
+    a.control.push_u16_be(0x8400)
+    a.control.push_u16_be((size - 32).to_u16())
+    a.control.resize_u8(size, 0)
+    seal(mut a.control)
+    true
+}
+
+priv fn confirm(mut a: Association, chunk: [u8]) {
+    if !a.is_probing() || a.discovery.attempts == 0 || chunk.len() != 20 ||
+        std.bytes.load_u32_be(chunk, 4) != 0x00010010 ||
+        std.bytes.load_u64_be(chunk, 8) != a.discovery.nonce ||
+        std.bytes.load_u32_be(chunk, 16).to_u64() != a.discovery.candidate { return }
+    a.discovery.lower = a.discovery.candidate
+    a.discovery.attempts = 0
+    a.discovery.due = a.now
+    a.tx.payload = a.discovery.lower - overhead(a.config)
+}

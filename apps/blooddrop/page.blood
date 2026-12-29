@@ -1,0 +1,1394 @@
+namespace blooddrop
+
+/// The same self-contained client runs in a browser tab, portable file or installed web app.
+priv const PAGE: str = r###"
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1e1c1b" media="(prefers-color-scheme:dark)">
+<meta name="theme-color" content="#fff8e9">
+<meta name="referrer" content="no-referrer">
+<title>BloodDrop • Direct file transfer</title>
+<link rel="icon" href="data:,">
+<meta name="description" content="Send files and folders directly between devices. No account or cloud upload needed.">
+<meta property="og:title" content="BloodDrop · Skip the cloud.">
+<meta property="og:description" content="Send a folder straight to another device. No account or cloud upload needed.">
+<style>/*TYPEFACE*//*STYLE*//*PLANS_STYLE*/</style></head>
+<body><svg width="0" height="0" aria-hidden="true"><defs>
+<symbol id="up" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+<symbol id="folderIcon" viewBox="0 0 24 24"><path d="M2 7V5q0-1 2-1h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2ZM2 10h20"/></symbol>
+<symbol id="doc" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5ZM14 3v5h5M9 13h6M9 17h4"/></symbol>
+<symbol id="scanIcon" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5M8 21H3v-5M3 12h18"/></symbol>
+<symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></symbol>
+<symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+<symbol id="listIcon" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></symbol>
+<symbol id="moveUp" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+<symbol id="moveDown" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></symbol>
+<symbol id="removeItem" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+</defs></svg>
+<main id="app">
+<header>
+<div class="brand"><svg width="30" height="36" viewBox="0 0 30 36" aria-hidden="true"><path fill="#ed331e" d="M15 0Q30 16 30 22A15 14 0 1 1 0 22Q0 16 15 0Z"/><path d="M15 11V27M9 21L15 27L21 21" fill="none" stroke="white" stroke-width="2.5"/></svg>BloodDrop</div>
+<nav aria-label="Transfer direction"><button id="tabSend" aria-pressed="true"><svg class="icon"><use href="#up"/></svg>Send</button><button id="tabReceive" aria-pressed="false"><svg class="icon"><use href="#down"/></svg>Receive</button></nav>
+<div class="tools"><!--PLAN_BUTTON--><button id="install" hidden>Install</button><button id="reset" hidden>Start over</button><button id="help" aria-label="How to pair" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 0c0 2.2-3 2-3 4M12 17h.01"/></svg><span id="helpLabel">Help</span></button></div>
+</header>
+<div class="stage">
+<div class="panel" id="panel">
+<div class="art" id="art">
+<svg class="route" viewBox="0 0 520 456" aria-hidden="true">
+<path id="flight" d="M447 74C540 23 535 233 372 330S-18 417 34 293C76 196 206 151 184 85C168 39 102 83 163 111C220 137 348 154 447 74" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="7 8" stroke-linecap="round"/>
+<g fill="#ffbe21" stroke="currentColor" stroke-width="3" stroke-linejoin="round">
+<path d="M56 96q1 22 20 23-19 1-20 23-2-21-20-23 18-1 20-23Z"/>
+<path d="M482 287q3 23 21 24-18 1-21 24-1-22-21-24 19-1 21-24Z"/>
+</g>
+<g>
+<animateMotion id="fly" begin="indefinite" dur="1.45s" rotate="auto"><mpath href="#flight"/></animateMotion>
+<g id="plane" fill="#fffefa" stroke="#211e1c" stroke-linejoin="round" stroke-width="3">
+<path d="m34 0-60-22 12 20-2 25Z"/><path d="m34 0-48-2-2 25 14-17Z" fill="#ffca3a"/>
+<path d="M34 0-2 6l-14 17Z" fill="#ffe7a5"/></g>
+</g>
+</svg>
+<button id="toss" aria-label="Fly a paper plane" title="Fly a paper plane">
+<!--ILLUSTRATION-->
+</button>
+<span id="tossNote" role="status" hidden></span>
+</div>
+<div id="qrArea" hidden><div id="panelLabel">Your pairing code</div><button id="qrButton" aria-haspopup="dialog" aria-label="Enlarge pairing code"><canvas id="qr"></canvas></button><small>Enlarge QR code · Keep private</small></div>
+<div id="panelStatus" hidden><h2 id="panelText"></h2><small id="panelDetail"></small></div>
+</div>
+<section class="details">
+<div class="intro"><h1 id="title" aria-live="polite" aria-atomic="true" tabindex="-1">Send files. <em>Skip the cloud.</em></h1>
+<p id="info">Move files and folders straight to another device on your network. No account needed.</p></div>
+<div id="dropzone">
+<input type="file" hidden id="source" multiple>
+<input type="file" hidden id="folder" multiple webkitdirectory>
+<div class="pickers"><button id="choose" class="pick"><svg class="icon"><use href="#doc"/></svg>Choose files</button>
+<button id="chooseFolder" class="folderPick"><svg class="icon"><use href="#folderIcon"/></svg>Choose folder</button></div>
+<div class="extras"><span class="desktop">or drop files anywhere</span><button id="draftStart"><svg class="icon"><use href="#listIcon"/></svg>Build a queue</button></div>
+<!--PRO_TOOLS_MARKUP-->
+</div>
+<!--SYNC-->
+<section id="queue" aria-label="Transfer queue" hidden>
+<div class="queueHead"><strong id="queueCount"></strong><small id="queueTotal"></small></div>
+<button id="selectFiles" hidden>Clear selection</button>
+<progress id="queueBar" hidden max="1" aria-label="Overall queue progress"></progress>
+<div id="queueItems" role="list" aria-label="Files"></div>
+<div class="queueFoot" id="pages" hidden><button id="prevPage">Previous</button><small id="pageLabel"></small><button id="nextPage">Next</button></div>
+<div id="draftControls" class="actions" hidden>
+<button id="addFiles" class="soft">Add files</button><button id="addFolder" class="soft">Add folder</button>
+<button id="sendQueue" class="primary">Pair devices</button></div>
+<div class="actions" id="queueSaves" hidden>
+<button id="saveAll" class="primary">Prepare ZIP</button>
+<a id="saveZip" class="primary" download="BloodDrop.zip" hidden>Save ZIP</a></div>
+<small id="archiveStatus" role="status" hidden></small>
+</section>
+<article id="file" hidden><svg class="icon"><use href="#doc"/></svg><div><b id="name"></b><small id="size"></small></div></article>
+<div id="compare" hidden><span id="digits"></span>Check all eight digits on both devices.</div>
+<div id="invite" hidden><b id="short"></b><small id="expiry"></small></div>
+<div id="pair" hidden>
+<div id="exchange" hidden>
+<!--PUBLISH-->
+<div class="actions"><button class="primary" id="copy">Copy code</button><button class="soft" id="shareCode" hidden>Share privately</button></div>
+<label id="codeLabel" for="offer">Your code</label><textarea id="offer" rows="1" readonly spellcheck="false"></textarea>
+<small id="nativeCheck" hidden></small>
+</div>
+<div id="entry">
+<!--PICKUP-->
+<label id="inputLabel" for="answer">Other device’s code</label>
+<textarea id="answer" enterkeyhint="go" rows="2" maxlength="16384" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Paste the code here"></textarea>
+<div class="actions"><button class="primary" id="join">Connect</button><button class="soft" id="scan" aria-haspopup="dialog"><svg class="icon"><use href="#scanIcon"/></svg>Scan QR</button></div>
+</div></div>
+<p id="warning" role="alert" hidden></p>
+<div id="reach" hidden>
+<label><span>Connect across networks</span><input type="checkbox" role="switch" id="internet" aria-describedby="privacy"></label>
+<small id="privacy"></small></div>
+<button id="sample" hidden><svg class="icon"><use href="#pulse"/></svg>Test the connection with 4 MiB</button>
+<button class="quiet" id="offline" hidden>Pair offline instead</button>
+<progress id="bar" hidden max="1" aria-label="File progress"></progress>
+<small id="rate" hidden></small>
+<input id="part" type="file" accept=".blooddrop" hidden>
+<div class="actions" id="actions">
+<button class="primary" id="confirm" aria-describedby="compare" hidden>Codes match · Send</button>
+<button class="primary" id="pause" hidden>Pause</button>
+<button class="soft" id="skipFile" hidden>Skip file</button>
+<button class="soft" id="checkpoint" hidden>Save progress &amp; stop</button>
+<button class="primary" id="accept" hidden>Receive file</button>
+<button class="soft" id="resume" hidden>Resume from file</button>
+<button id="cancel" class="quiet" hidden>Decline</button>
+<a class="primary" id="save" hidden>Save file</a>
+<button class="soft" id="shareFile" hidden>Share file</button>
+<button id="forget" class="quiet" hidden>Clear temporary copy</button>
+</div>
+<small id="hash" hidden></small>
+<details id="result" hidden><summary>Connection report</summary>
+<p id="metrics"></p><p>Local diagnostics only. No addresses or file names. Nothing is uploaded.</p>
+<button class="soft" id="report">Save report</button></details>
+</section></div>
+<footer><div class="row"><svg class="icon"><use href="#lock"/></svg><span id="state">End-to-end encryption</span></div><span id="foot">WebRTC · No file server</span></footer>
+<dialog id="guide" aria-labelledby="guideTitle"><h2 id="guideTitle" tabindex="-1" autofocus>How to pair</h2>
+<p>Choose Receive on one device. On the sender, choose your files, then scan or paste the receiver’s code. Send the answer back the same way.</p>
+<p>Compare all eight digits in person or over a trusted channel before sending. Keep your pairing codes private and both screens open.</p>
+<h3>Connection privacy</h3>
+<p>For different networks, turn on Connect across networks on both devices before pairing. Cloudflare’s free STUN service helps find your public address. The other device can see it before you confirm. BloodDrop uses no relay, so some networks cannot connect.</p>
+<h3>Pairing offline</h3>
+<p>Both devices still need a direct connection. Choose Pair offline instead when shown. Share the long code on Receive with the sender, then enter the answer code on the receiving device.</p>
+<h3>Saving and resuming</h3>
+<p>Save verified files before leaving. To resume a single file, choose Resume from file on a new offer. Keep .blooddrop progress files private. They contain unencrypted file data.</p>
+<p>On mobile, keep BloodDrop visible.<!--INSTALL_HELP--></p>
+<button class="primary" id="helpDone">Got it</button></dialog>
+<dialog id="camera" aria-labelledby="cameraTitle"><h2 id="cameraTitle">Scan a code</h2><video id="view" autoplay muted playsinline></video><p id="cameraInfo" role="status">Point the camera at the other screen.</p><div class="actions"><button class="soft" id="photo">Use a photo</button><button id="closeCam">Cancel</button></div><input type="file" accept="image/png,image/jpeg" hidden id="photoFile"></dialog>
+<dialog id="zoom" aria-label="Enlarged pairing code"><canvas id="largeQR"></canvas><button id="closeZoom">Close</button></dialog>
+<!--PLANS-->
+</main>
+<script>
+'use strict';
+/*HASH_PROVIDER*/
+/*QR_PROVIDER*/
+if(window.top!==window.self||!window.isSecureContext||!window.RTCPeerConnection){
+ document.body.textContent='Open BloodDrop directly in a current browser using HTTPS, localhost or the trusted offline file.';
+ throw Error('A secure top-level WebRTC context is required.');
+}
+const app=document.getElementById('app'),original=app.cloneNode(true);
+const hosted=false;
+let initialCode=hosted?location.hash.slice(1):'';
+const token=!hosted&&location.protocol==='http:'&&location.hostname==='127.0.0.1'?location.hash.slice(1):'';
+if(token||initialCode)history.replaceState(null,'','/');
+const standalone=!token;
+let installPrompt;
+window.addEventListener('beforeinstallprompt',event=>{
+  event.preventDefault();installPrompt=event;
+  if(standalone&&document.getElementById('reset').hidden)document.getElementById('install').hidden=false;
+});
+window.addEventListener('appinstalled',()=>{
+ installPrompt=null;document.getElementById('install').hidden=true;
+});
+let dispose=()=>{},restore=()=>false;
+/*BROWSER_ENGINE*/
+function openView(direction,manual=false,carry=null,discovery=null){
+ /*INSTALL_ROUTE*/const online=hosted&&!manual&&(navigator.onLine||!!initialCode);
+ dispose();
+ const root=original.cloneNode(true);
+ document.getElementById('app').replaceWith(root);
+ const el=id=>root.querySelector('#'+id);
+ root.setAttribute('data-state','idle');
+ const sender=direction==='send';
+ if(!sender)root.classList.add('receiving');
+ document.title=(sender?'Send':'Receive')+' · BloodDrop';
+ const scope=new AbortController();
+ if(hosted)window.addEventListener('hashchange',()=>{
+   const next=location.hash.slice(1);
+   history.replaceState(null,'',location.pathname);
+   if(!next)return;
+   if(phase!=='idle'&&!confirm('Leave this screen and open the new invitation? Unsaved progress will be lost.'))return;
+   initialCode=next;
+   openView('receive',false,null,internet);
+ },{signal:scope.signal});
+ const internet=standalone&&(discovery??DEFAULT_DISCOVERY);
+ // Only the fixed STUN service is permitted. The peer never supplies ICE servers.
+ const iceServers=internet?[{urls:'STUN_ENDPOINT'}]:[];
+ let pc=createPeer(),reversed=false;
+ const noPath='No direct path was found. Try another network or put both devices on the same Wi-Fi. Relaying is disabled.';
+ let channel,dead=false,camera,wake,selected,peerAnswer=false,sync=null;
+ let localPause=false,remotePause=false,wakeSend;
+ let waiting=false,suspended=false,recovery,pairedId,recoveries=0,recoveryTime=0,initialReversed=false;
+ const resuming=()=>!!recovery?.active;
+ /*INVITATIONS*/
+ /*RECOVERY*/
+ /*ARCHIVE*/
+ /*QUEUE*/
+ /*PRO_TOOLS*/
+ if(online){
+   el('guide').querySelector('p').textContent='Choose files or a folder. On the other device, open the private link or choose Receive to scan the QR code or enter the code.';
+   el('guide').querySelectorAll('p')[1].textContent='Press Connect. Compare all eight digits over a trusted channel. Send only if they match. Keep invitations private and both screens open.';
+ }
+ // This local interaction never touches a file or starts pairing.
+ let flights=0,landing;
+ el('fly').addEventListener('beginEvent',()=>el('plane').classList.add('flying'));
+ el('fly').addEventListener('endEvent',()=>el('plane').classList.remove('flying'));
+ el('toss').onclick=()=>{
+   if(dead||!sender||phase!=='idle')return;
+   el('tossNote').textContent=++flights===1?'Air mail!':flights+' flights';
+   show('tossNote');clearTimeout(landing);
+   landing=setTimeout(()=>hide('tossNote'),1700);
+   if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+    el('fly').beginElement?.();
+    el('toss').animate?.([{transform:'rotate(0)'},{transform:'translateY(-9%) rotate(-9deg)',offset:.36},
+     {transform:'translateY(2%) rotate(2deg)',offset:.78},{transform:'rotate(0)'}],{duration:580,easing:'ease-out'});
+   }
+ };
+ function warn(s){el('warning').textContent=s;el('warning').hidden=!s}
+ function compact(){root.classList.remove('pairing');root.classList.add('compact');hide('dropzone','qrArea','pair');show('art')}
+ function panel(label,detail){
+   root.setAttribute('data-state',phase);
+   hide('dropzone','qrArea');show('art','panelStatus');
+   el('toss').disabled=true;hide('tossNote');
+   el('panelText').textContent=label;el('panelDetail').textContent=detail;
+ }
+ function displayFile(f){el('name').textContent=f.name;el('size').textContent=size(f.size);el('size').title=f.size.toLocaleString()+' bytes';show('file')}
+ function change(next,reset=false){
+   if(!standalone)return;
+   if(!stopped()&&(sync||queue||recovery||['transfer','verify','checking','preparing','sending','hashing'].includes(phase))&&
+      !confirm('Stop this transfer? Unsaved progress will be lost.'))return;
+   if((url||hasCopies())&&!confirm('Release the temporary copies? Save them first if you need them.'))return;
+   openView(next,reset?false:manual,null,internet);
+   document.getElementById(next==='send'?'tabSend':'tabReceive').focus();
+ }
+ function stopVideo(){
+   if(camera?.frame!==undefined)cancelAnimationFrame(camera.frame);
+   camera?.stream?.getTracks().forEach(t=>t.stop());
+   if(camera)camera.stream=null;
+   el('view').srcObject=null;
+ }
+ function closeCamera(){
+   stopVideo();camera=null;
+   if(el('camera').open)el('camera').close();
+ }
+ function endPower(){
+    wake?.release().catch(()=>{});wake=null;
+ }
+ async function keepAwake(){
+    if(!navigator.wakeLock||wake||document.hidden||dead||!['transfer','sending','checking','hashing','preparing'].includes(phase))return;
+    try{const w=await navigator.wakeLock.request('screen');
+        if(dead||stopped())await w.release();else{wake=w;w.onrelease=()=>{if(wake===w)wake=null}}
+    }catch{}
+ }
+ document.addEventListener('visibilitychange',keepAwake,{signal:scope.signal});
+ el('tabSend').setAttribute('aria-pressed',String(sender));el('tabReceive').setAttribute('aria-pressed',String(!sender));
+ el('tabSend').onclick=()=>{if(!sender)change('send')};
+ el('tabReceive').onclick=()=>{if(sender)change('receive')};
+ el('reset').onclick=()=>change(direction,true);
+ el('install').hidden=!installPrompt||!standalone;
+ el('install').onclick=async()=>{
+  if(!installPrompt)return;
+  const prompt=installPrompt;installPrompt=null;hide('install');
+  try{await prompt.prompt()}catch{warn('Use the Install option in your browser menu.')}
+ };
+ el('help').onclick=()=>{el('guide').showModal();el('guide').scrollTop=0};el('helpDone').onclick=()=>el('guide').close();
+ if(!standalone){root.querySelector('nav').hidden=true;el('foot').textContent='Single-use link'}
+ else{
+  show('reach');el('internet').checked=internet;
+  el('privacy').textContent=internet?'Cloudflare STUN finds your public address. The other device can see it during pairing. No relay.':'Local addresses only. Enable this on both devices to connect over the internet.';
+  if(internet)el('info').textContent='Send a photo or a whole folder straight to another device. No account needed.';
+  el('internet').onchange=()=>{
+    if(waiting||dead)return;
+    const typed=online&&!sender?el('answer').value:'';
+    openView(direction,manual,null,el('internet').checked);
+    if(typed){
+     const answer=document.getElementById('answer');
+     answer.value=typed;answer.oninput?.();
+    }
+    document.getElementById('internet').focus({preventScroll:true});
+  };
+ }
+const batch=262144, blobBudget=64*1024*1024, /*HEX*/;
+const digest=h=>hex(h.digest());
+const units=['bytes','KiB','MiB','GiB','TiB','PiB'];
+const quantity=new Intl.NumberFormat(undefined,{maximumFractionDigits:2});
+function size(n){
+ if(n===1)return '1 byte';
+ let unit=0;
+ while(n>=1024&&unit<units.length-1){n/=1024;unit++}
+ return quantity.format(n)+' '+units[unit];
+}
+const block=new Uint8Array(batch+16384);
+let phase=sender?'idle':'connect', received=0, used=0, meta, timer, url, prefix, rootHash, hash;
+let disconnect,paused=false, serial=Promise.resolve(), queued=0, latest=0, speed=0, previous=0;
+let dir, handle, writer, entry, segments=[], storage='',stage='protocol';
+let scanMs=0,scanReads=0,payloadReads=0,peakBuffered=0,peakPending=0;
+const stopped=()=>['sent','ready','partial','stopped','saving'].includes(phase);
+function show(...ids){for(const id of ids)el(id).removeAttribute('hidden')}
+function hide(...ids){for(const id of ids)el(id).setAttribute('hidden','')}
+// Announce state changes without reading out each progress update.
+function heading(text){
+ if(el('title').textContent===text)return;
+ el('title').textContent=text;document.title=text+' · BloodDrop';
+}
+function title(text,info){heading(text);el('info').textContent=info}
+function waitingForSave(){return sender&&phase==='receipt'&&sync?.active&&sync.written>=0}
+function watch(ms){
+ clearTimeout(timer);
+ timer=setTimeout(()=>{
+  if(phase==='connect'&&pc.remoteDescription)setupFailed('deadline');
+  else if(waitingForSave()||online&&eligible()&&ms===60000)lost('The transfer stalled.');
+  else interrupt(phase==='approval'?'The sender did not confirm in time.':'The session expired.');
+ },ms);
+}
+function send(text){
+ try{if(channel?.readyState==='open'){channel.send(text);return true}}catch{}
+ if(!dead&&!stopped())lost('The connection was interrupted.');
+ return false;
+}
+async function discard(){
+ // A pending OPFS write or close may still own the entry's exclusive lock.
+ await serial.catch(()=>{});
+ return releaseStore();
+}
+async function releaseStore(){
+ if(writer)try{await writer.abort()}catch{}
+ writer=null;segments=[];prefix=null;
+ if(dir&&entry)try{await dir.removeEntry(entry);entry=null}catch{return false}
+ return true;
+}
+function awaitingReceiver(){return phase==='offer'||phase==='offered'}
+function awaitingApproval(){return phase==='approval'||phase==='confirm'||awaitingReceiver()}
+function forgetSession(){
+ clearTimeout(recovery?.deadline);
+ recovery=null;pairedId=null;
+}
+function fail(reason){
+ if(['sent','ready','partial','stopped'].includes(phase))return;
+ const interruptedSave=sync?.saving;
+ if(interruptedSave)reason=url?reason+' '+syncSaveWarning:syncSaveWarning;
+ if(online)retire();
+ forgetSession();
+ clearInterval(setupTimer);
+ if(awaitingApproval()&&reportStart===null&&!finishedReport)
+  reportSetup('approval',awaitingReceiver()?'waiting for receiver':'waiting for sender');
+ finishReport('stopped');
+ if(sync)detachSync();
+ phase='stopped';clearTimeout(timer);clearTimeout(disconnect);wakeSend?.();endPower();closeCamera();compact();hide('confirm','compare','shareFile');if(standalone)show('reset');panel('Transfer stopped',interruptedSave?'Save unconfirmed':'No new file was released.');
+ hide('accept','resume','pause','cancel','bar','pair','checkpoint','rate');
+ hide('skipFile');
+ if(queue){
+  if(activeItem())activeItem().status=url?'Verified · save manually':'Stopped';
+  renderQueue();offerDownloads();
+  if(hasCopies())panel('Queue stopped',fileCount(queue.verified)+' still available');
+ }
+ title('Transfer stopped',reason);el('state').textContent='Disconnected';
+ // A browser-backed download needs its entry until Clear or disposal.
+ send('cancel');pc.close();if(!url)discard();
+}
+async function openStore(){
+ // Small suffixes fit comfortably in the bounded fallback. Avoid the extra
+ // filesystem transaction and file snapshot on the critical path.
+ if((queue?queue.total+queue.retained:meta.size-received)<=8*1024*1024){storage='Browser blobs';return}
+ // Use a new, unrelated name for each transfer. Never overwrite a user file.
+ if(navigator.storage?.getDirectory){
+  try{dir=await navigator.storage.getDirectory()}catch{dir=null}
+ }
+ if(dir){
+  entry='blooddrop-'+crypto.randomUUID();
+  handle=await dir.getFileHandle(entry,{create:true});
+  if(handle.createWritable){
+   writer=await handle.createWritable();storage='Browser storage';return;
+  }
+  await dir.removeEntry(entry);entry=null;
+ }
+ // Without private storage, checkpoint the suffix before retaining too many blobs.
+ storage='Browser blobs';
+ if(queue&&queue.retained+meta.size>blobBudget)throw new DOMException('Queue storage','QuotaExceededError');
+ if(meta.size-received>blobBudget)warn('Private storage is unavailable. Save a progress file every 64 MiB and resume on a new connection.');
+}
+function progress(force=false){
+ const now=performance.now();
+ if(!force&&now-latest<160)return;
+ if(now>latest&&received>previous)speed=(received-previous)*1000/(now-latest);
+ previous=received;latest=now;
+ listSummary();
+ el('bar').value=meta.size?received/meta.size:1;
+ el('info').textContent=size(received)+' of '+size(meta.size)+' · '+(el('bar').value*100).toFixed(1)+'%';
+ el('rate').textContent=storage+' · '+(paused||remotePause?'Paused':(speed/1048576).toFixed(1)+' MiB/s');
+}
+async function flush(){
+ if(!used)return;
+ const data=block.subarray(0,used);
+ if(writer){
+  stage='write';
+  const written=writer.write(data);
+  // The ordered receive queue owns this block until the write finishes.
+  // Overlap hashing with I/O, but never credit an unfinished write.
+  hash.update(data);
+  await written;
+  stage='protocol';
+ }else{
+  segments.push(new Blob([data]));
+  hash.update(data);
+ }
+ received+=used;used=0;
+ if(phase==='transfer'){send('ack '+received);progress()}
+}
+async function resultBlob(partial){
+ const chunks=[];
+ if(partial)chunks.push('BD2 '+rootHash+' '+digest(hash.clone())+String.fromCharCode(10));
+ if(prefix)chunks.push(prefix);
+ if(writer){
+  stage='close';
+  await writer.close();writer=null;
+  stage='snapshot';
+  const suffix=await handle.getFile();
+  stage='stored size';
+  if(suffix.size!==received-(prefix?.size||0))throw Error('Storage length');
+  if(!partial&&!prefix)return suffix;
+  chunks.push(suffix);
+ }else for(const part of segments)chunks.push(part);
+ stage='assembly';
+ const blob=new Blob(chunks,{type:'application/octet-stream'});
+ if(blob.size!==received+(partial?134:0))throw Error('Length');
+ return blob;
+}
+function offerDownload(blob,partial){
+ url=URL.createObjectURL(blob);
+ el('save').href=url;el('save').download=leaf(meta.name)+(partial?'.blooddrop':'');
+ el('save').textContent=partial?'Save progress file':'Save file';
+ show('save','forget');
+}
+function publish(blob,partial){
+ stage='download';
+ offerDownload(blob,partial);
+ finishReport(partial?'partial':'verified');
+ forgetSession();
+ clearTimeout(timer);phase=partial?'partial':'ready';endPower();panel(partial?'Resume later':'File verified',size(received));
+ hide('accept','resume','pause','cancel','bar','pair','checkpoint','rate');
+ hide('skipFile');if(queue){renderQueue();offerDownloads()}
+ if(!partial&&navigator.canShare){
+  try{const file=new File([blob],meta.name,{type:'application/octet-stream'});
+   if(navigator.canShare({files:[file]})){show('shareFile');el('shareFile').onclick=async()=>{
+    try{await navigator.share({files:[file]})}catch(e){if(e.name!=='AbortError')warn('Use Save file to keep this download.')}
+   }}
+  }catch{}
+ }
+ if(partial){
+  title('Keep your progress',size(received)+' received. Save the progress file before closing this tab. It contains unencrypted file data. Choose Resume from file on a fresh link.');
+  el('state').textContent='Partial · keep private';
+ }else{
+  title('Ready to save','The file matches the sender’s SHA-256 digest. Save it before closing this page.');
+  el('hash').textContent=rootHash;show('hash');el('state').textContent='Verified · SHA-256';
+ }
+}
+function interrupt(reason){
+ if(dead||stopped())return;
+ if(sync){fail(reason);return}
+ if(sender||!rootHash||received+used===0||phase==='verify'){fail(reason);return}
+ if(online)retire();
+ forgetSession();clearInterval(setupTimer);clearTimeout(disconnect);
+ phase='saving';clearTimeout(timer);endPower();send('cancel');pc.close();
+ hide('pause','cancel','checkpoint','skipFile');title('Saving progress…',reason);
+ serial=serial.then(async()=>{
+  if(dead||phase!=='saving')return;
+  await flush();
+  if(dead||phase!=='saving')return;
+  const file=await resultBlob(true);
+  if(!dead&&phase==='saving')publish(file,true);
+ }).catch(()=>fail('Progress could not be saved. Check available disk space.'));
+}
+function lost(reason){
+ if(dead||stopped()||resuming())return;
+ const peer=pc;
+ // Stop admitting messages before taking a snapshot of the write queue.
+ // Bytes arriving later will be requested from the committed cursor.
+ if(!sender&&channel)channel.onmessage=null;
+ function settle(){
+  if(dead||stopped()||pc!==peer||resuming())return;
+  // The receiver already has a verified file. It cannot replay a
+  // destination write or safely infer a receipt through a new channel.
+  if(waitingForSave())fail('Delivery unconfirmed. Ask the receiver to check the destination folder.');
+  else if(online&&eligible())reconnect();
+  else interrupt(reason);
+ }
+ // A channel can close while the final ordered writes and digest are pending.
+ if(sender)settle();
+ else serial.then(settle);
+}
+/*FILE_SCAN*/
+async function start(file){
+ if(phase!=='offer')return;
+ phase='preparing';keepAwake();hide('accept','resume','compare');show('bar');el('cancel').textContent='Cancel';
+ hash=bloodDropHash();
+ let request='accept';
+ try{
+  if(file){
+   if(file.size<=134||file.size-134>meta.size)throw Error();
+   const head=new TextDecoder('utf-8',{fatal:true}).decode(await file.slice(0,134).arrayBuffer());
+   if(dead||phase!=='preparing')return;
+   const fields=head.slice(0,-1).split(' ');
+   const valid=s=>s.length===64&&!/[^0-9a-f]/.test(s);
+   if(head.charCodeAt(133)!==10||fields.length!==3||fields[0]!=='BD2'||!valid(fields[1])||!valid(fields[2]))throw Error();
+   prefix=file.slice(134);
+   let shown=-Infinity;
+   if(!await scanFile(prefix,hash,0,()=>!dead&&phase==='preparing',(at,now)=>{
+    received=at;
+    if(now-shown>=160||at===prefix.size){
+     title('Checking progress…',size(at)+' of '+size(prefix.size));el('bar').value=at/meta.size;
+     shown=now;
+    }
+    return true;
+   }))return;
+   if(digest(hash.clone())!==fields[2])throw Error();
+   request='resume '+received+' '+fields[1]+' '+fields[2];
+  }
+ }catch{fail('This progress file is damaged or does not fit the offer. Your original progress file is unchanged.');return}
+ if(phase!=='preparing')return;
+ phase='checking';watch(60000);
+ title('Checking the source…',file?'Matching your progress with the original file.':'Calculating a SHA-256 fingerprint before transfer.');
+ if(online){
+  const token=randomProof();
+  armRecovery(token,request);
+  send('approve '+token+' '+request);
+ }else send(request);
+}
+el('accept').onclick=()=>{
+ if(phase!=='offer'||queue?.started)return;
+ if(sync&&!receiveOnce())return;
+ if(queue)nextFile().catch(()=>fail('Could not start the queue.'));
+ else start(null);
+};
+el('resume').onclick=()=>el('part').click();
+el('part').onchange=()=>{if(el('part').files[0])start(el('part').files[0])};
+function receiveStatus(){
+ el('pause').textContent=paused?'Continue':'Pause';
+ heading(paused?'Paused':remotePause?'Sender paused':'Receiving…');
+ progress(true);watch(paused||remotePause?600000:60000);
+}
+el('pause').onclick=()=>{
+ if(phase!=='transfer')return;
+ paused=!paused;send(paused?'pause':'continue');
+ receiveStatus();
+};
+el('checkpoint').onclick=()=>interrupt('Preparing a private copy of your progress.');
+el('cancel').onclick=()=>fail('You cancelled this transfer. Any saved progress file is unchanged.');
+el('forget').onclick=async()=>{
+ if((url||hasCopies())&&!confirm('Clear temporary copies? Save the files you need first.'))return;
+ if(url)URL.revokeObjectURL(url);url=null;hide('save','forget','hash','file','shareFile');el('shareFile').onclick=null;
+ hide('queue','queueSaves','archiveStatus','saveZip');
+ const removed=await discard(),released=await releaseQueue();
+ if(dead)return;
+ if(!removed||!released){
+  panel('Cleanup incomplete','A temporary file may remain.');
+  title('Cleanup incomplete','Try again or clear this site’s data after saving any other transfers.');
+  show('forget');return;
+ }
+ panel('Cleared','Temporary copy released');
+ title('Cleared','The temporary copy has been released. Files you downloaded are unchanged.');
+};
+function grace(peer){
+ clearTimeout(disconnect);
+ // Comparing digits on a phone can put Safari in the background.
+ disconnect=setTimeout(()=>{
+  if(peer!==pc||peer.connectionState!=='disconnected')return;
+  if(phase==='connect')setupFailed('disconnected');
+  else lost('The connection was lost.');
+ },awaitingApproval()?30000:5000);
+}
+function createPeer(){
+ const peer=new RTCPeerConnection({iceServers,iceCandidatePoolSize:0});
+ peer.addEventListener('connectionstatechange',()=>{
+  if(peer!==pc||dead||stopped())return;
+  clearTimeout(disconnect);disconnect=null;
+  if(peer.connectionState==='failed'){
+   if(phase==='connect')setupFailed('peer failed');
+   else lost('The connection failed.');
+  }
+  if(peer.connectionState==='disconnected')grace(peer);
+ });
+ peer.addEventListener('iceconnectionstatechange',()=>{
+  if(peer!==pc||phase!=='connect')return;
+  if(['connected','completed'].includes(peer.iceConnectionState))pathResponded=true;
+  if(peer.iceConnectionState==='failed')setupFailed('ICE failed');
+ });
+ return peer;
+}
+function listenForChannel(peer){
+ peer.ondatachannel=e=>{
+  if(peer!==pc||dead||stopped()){e.channel.close();return}
+  wire(e.channel);
+ };
+}
+function setupFailed(cause){
+ if(dead||phase!=='connect')return;
+ const dtls=pc.sctp?.transport?.state;
+ const reached=dtls==='connected'||['connected','completed'].includes(pc.iceConnectionState);
+ if(!reached&&dtls!=='failed'&&online&&reverseOnFailure(cause))return;
+ stopSetup('connect',cause,dtls==='failed'?'The encrypted handshake failed.':reached?'The data channel did not open.':noPath);
+}
+function stopSetup(at,cause,reason){
+ if(resuming()){giveUp(reason);return}
+ reportSetup(at,cause);
+ fail(reason);
+}
+
+async function processMessage(data){
+ if(stopped())return;
+ if(data==='cancel'){fail('The sender stopped the transfer.');return}
+ if(hosted&&typeof data==='string'&&data.startsWith('sync ')){
+  await syncMessage(data);return;
+ }
+ if(phase==='omitting'){await drainSkipped(data);return}
+ if(phase==='manifest'||phase==='approval'&&typeof data==='string'&&data.startsWith('queue ')){
+  try{await readManifest(data)}catch{fail('This file list has unsafe, duplicate or invalid entries.')}
+  return;
+ }
+ if(phase==='approval'){
+  if(typeof data!=='string'||data.length>8192)throw Error();
+  meta=JSON.parse(data);
+  if(typeof meta.name!=='string'||meta.name.length===0||/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/.test(meta.name)||meta.name.includes('/')||meta.name.includes(String.fromCharCode(92))||!Number.isSafeInteger(meta.size)||meta.size<0)throw Error();
+  phase='offer';compact();panel('Incoming file','Encrypted · WebRTC');displayFile(meta);
+  title('A file for you','Accept only files you expect. To continue a transfer, select your private .blooddrop progress file.');
+  el('state').textContent='Encrypted · DTLS';
+  show('file','accept','cancel','resume');watch(600000);return;
+ }
+ if(phase==='checking'){
+  if(data==='mismatch'){fail('The source or saved prefix changed. No new file bytes were sent.');return}
+  if(typeof data==='string'&&data.startsWith('checking ')){
+   title('Checking the source…',size(Number(data.slice(9)))+' checked.');watch(60000);return;
+  }
+  const fields=data.split(' ');
+  if(fields.length!==3||fields[0]!=='begin'||fields[1]!==String(received)||fields[2].length!==64||/[^0-9a-f]/.test(fields[2]))throw Error();
+  if(rootHash&&fields[2]!==rootHash)throw Error();
+  if(!rootHash){
+   rootHash=fields[2];
+   stage='open';
+   await openStore();
+   stage='protocol';
+  }
+  if(phase!=='checking')return;
+  beginReport(received);phase='transfer';keepAwake();show('pause','rate');
+  previous=received;latest=performance.now();receiveStatus();return;
+ }
+ if(phase!=='transfer')throw Error();
+ if((online||peerAnswer)&&(data==='hold'||data==='release')){
+  remotePause=data==='hold';receiveStatus();return;
+ }
+ if(data instanceof ArrayBuffer){
+  if(data.byteLength===0||data.byteLength>16384||received+used+data.byteLength>meta.size)throw Error();
+  if(!writer&&received-(prefix?.size||0)+used+data.byteLength>blobBudget){
+   interrupt('The browser memory limit for this transfer was reached. Save your progress and resume.');
+   return;
+  }
+  block.set(new Uint8Array(data),used);used+=data.byteLength;
+  if(used>=batch){
+   await flush();
+   if(phase==='transfer'){if(!sync)show('checkpoint');watch(paused||remotePause?600000:60000)}
+  }
+  return;
+ }
+ if(data!=='end'||received+used!==meta.size)throw Error();
+ phase='verify';clearTimeout(timer);hide('checkpoint','pause','skipFile');title('Verifying…','Checking every byte.');
+ await flush();
+ if(dead||phase!=='verify')return;
+ stage='digest';
+ if(digest(hash)!==rootHash){fail('The SHA-256 check failed. Nothing was released. Try a fresh transfer.');return}
+ const file=await resultBlob(false);
+ if(dead||phase!=='verify')return;
+ if(queue){await commitItem(file);return}
+ publish(file,false);
+ if(!send('verified '+rootHash))warn('File verified here. The sender may not have received confirmation.');
+}
+function incoming(event){
+ if(dead||stopped())return;
+ // Stop revokes ongoing consent immediately, even during a slow folder
+ // write. The writer checks the live session before each block and close.
+ if(sync?.active&&(event.data==='sync stop'||event.data==='cancel')){stopSync(false);return}
+ const data=event.data,n=typeof data==='string'?data.length:data.byteLength;
+ if(!n||n>16384||queued+n>4194304){fail('The sender exceeded the receiver window.');return}
+ queued+=n;
+ serial=serial.then(()=>processMessage(data)).catch(e=>fail(e.name==='QuotaExceededError'?'Not enough browser storage.':'Transfer failed during '+stage+'. Nothing was released.')).finally(()=>{queued-=n});
+};
+let sent=0,confirmed=0,flow,sourceHash,completed=false;
+function stoppedSend(peer){return dead||stopped()||peer!==pc||channel?.readyState!=='open'}
+function wakeSender(){wakeSend?.();wakeSend=null}
+function waitSender(){
+ return new Promise(resolve=>{
+   let done=false;
+   const resume=()=>{if(done)return;done=true;clearTimeout(timeout);wakeSend=null;resolve()};
+   const timeout=setTimeout(resume,250);
+   wakeSend=resume;
+ });
+}
+function pauseStatus(){
+ const holding=localPause||remotePause;
+ el('pause').textContent=localPause?'Continue':'Pause';
+ heading(remotePause?'Receiver paused':localPause?'Paused':'Sending…');
+ el('info').textContent=size(confirmed)+' confirmed of '+size(meta.size);
+ if(holding)el('rate').textContent='Keeping the connection open';
+ watch(holding?600000:60000);wakeSender();
+}
+async function supply(request,peer,item){
+ const inactive=()=>stoppedSend(peer)||item!==activeItem();
+ phase='hashing';keepAwake();watch(60000);
+ let offset=0,target='',part='';
+ if(request!=='accept'){
+   const fields=request.split(' '),valid=s=>s.length===64&&!/[^a-f0-9]/.test(s);
+   if(fields.length!==4||fields[0]!=='resume'||!/^[0-9]{1,16}$/.test(fields[1])||!valid(fields[2])||!valid(fields[3]))throw Error();
+   offset=Number(fields[1]);target=fields[2];part=fields[3];
+   if(!Number.isSafeInteger(offset)||offset<1||offset>selected.size)throw Error();
+ }
+ if(recovery?.epoch){
+  if(!sourceHash&&request!==recovery.request)throw Error();
+  if(sourceHash&&(offset<confirmed||offset>sent||offset&&target!==sourceHash))throw Error();
+ }
+ title('Checking the file','Computing SHA-256 before transfer.');
+ panel('Checking source','Keep both devices awake.');show('bar');
+ const h=bloodDropHash();let prefixOK=offset===0,notify=performance.now(),shown=-Infinity;
+ if(!await scanFile(selected,h,offset,()=>!inactive(),(pos,now)=>{
+   if(pos===offset)prefixOK=digest(h.clone())===part;
+   if(now-shown>=160||pos===selected.size){el('bar').value=pos/selected.size;shown=now}
+   if(now-notify>1000){
+    if(!send('checking '+pos))return false;
+    notify=now;watch(60000);
+   }
+   return true;
+ }))return;
+ if(inactive())return;
+ const checked=digest(h);
+ if(!prefixOK||(offset&&target!==checked)||(sourceHash&&checked!==sourceHash)){
+   send('mismatch');fail('This progress file does not match the source. Nothing was sent.');return;
+ }
+ sourceHash=checked;
+ sent=confirmed=offset;flow.reset(offset);beginReport(offset);
+ phase='sending';latest=performance.now();previous=confirmed;el('bar').value=confirmed/Math.max(1,meta.size);
+ if(!send('begin '+offset+' '+sourceHash))return;
+ if(localPause&&!send('hold'))return;
+ panel('Direct transfer','Encrypted · WebRTC');
+ show('rate','pause');el('pause').onclick=()=>{
+  if(phase!=='sending')return;
+  localPause=!localPause;
+  if(!send(localPause?'hold':'release'))return;
+  pauseStatus();
+ };
+ pauseStatus();
+/*SEND_WINDOW*/
+ if(inactive())return;
+ phase='receipt';hide('pause');
+ if(sync?.active)sync.written=-1;
+ if(!send('end'))return;
+ title('Verifying…','Waiting for the receiver to check the complete file.');watch(60000);
+}
+function senderMessage(event){
+ if(dead||stopped())return;
+ const value=event.data;
+ if(typeof value!=='string'||value.length>1024){fail('Unexpected receiver message.');return}
+ if(value==='cancel'){fail('The receiver stopped the transfer.');return}
+ if(sync&&syncReply(value))return;
+ if(queue&&value==='skip'&&phase==='offered'){senderNext(true);return}
+ if(queue&&value==='omit'&&['hashing','sending','receipt'].includes(phase)){
+  if(send('omitted'))senderNext(true);
+  return;
+ }
+ if(resuming()&&recovery.waiting&&!recovery.pending&&value.startsWith('continue ')){
+  recovery.pending=value;return;
+ }
+ if(phase==='offered'||phase==='continuation'){
+   const peer=pc,item=activeItem();
+   if(queue&&phase==='offered')sendItem();
+   let request;
+   try{request=online?recoveryControl(value):value}
+   catch{fail('The receiver response was invalid.');return}
+   supply(request,peer,item).catch(()=>{
+    if(peer===pc&&item===activeItem()&&!resuming())fail('Could not read or send this file. Keep it unchanged during transfer.');
+   });
+   return;
+ }
+ if(phase==='receipt'&&value==='verified '+sourceHash){
+   if(queue){senderNext(false);return}
+   finishReport('verified');forgetSession();phase='sent';completed=true;clearTimeout(timer);endPower();hide('pause','cancel','rate','bar');
+   title('File delivered','The other device verified the complete file.');panel('Verified','SHA-256 matched');
+   el('hash').textContent=sourceHash;show('hash','reset');el('state').textContent='Transfer complete';
+   channel.close();pc.close();return;
+ }
+ if(phase==='sending'||phase==='receipt'){
+   if(value==='pause'||value==='continue'){
+     if(phase==='sending'){remotePause=value==='pause';pauseStatus()}
+     return;
+   }
+   if(/^ack [0-9]{1,16}$/.test(value)){
+     const n=Number(value.slice(4));
+     if(Number.isSafeInteger(n)&&n>confirmed&&n<=sent&&flow.ack(n,sent)){
+       confirmed=n;el('bar').value=n/meta.size;
+       const now=performance.now();
+       if(phase==='sending'&&!localPause&&!remotePause&&now-latest>=160){
+         const rate=(confirmed-previous)*1000/(now-latest);
+         el('rate').textContent=(rate/1048576).toFixed(1)+' MiB/s · '+Math.round(100*n/meta.size)+'%';
+         el('info').textContent=size(n)+' confirmed of '+size(meta.size);
+         latest=now;previous=n;
+         listSummary();
+       }
+       watch(localPause||remotePause?600000:60000);wakeSender();return;
+     }
+   }
+ }
+ fail('The receiver response was invalid.');
+}
+function fingerprint(sdp){
+ const values=new Set(sdp.split(String.fromCharCode(10)).map(x=>x.trim()).filter(x=>x.startsWith('a=fingerprint:sha-256 ')));
+ if(values.size!==1)throw Error();
+ return [...values][0];
+}
+function identity(){
+ const pins=[fingerprint(pc.localDescription.sdp),fingerprint(pc.remoteDescription.sdp)].sort();
+ if(pins[0]===pins[1])throw Error();
+ const sum=bloodDropHash().update(new TextEncoder().encode(pins.join('|'))).digest();
+ pairedId=hex(sum);
+ const digits=String(new DataView(sum.buffer,sum.byteOffset).getUint32(0)%100000000).padStart(8,'0');
+ el('digits').textContent=digits.slice(0,4)+' '+digits.slice(4);
+ el('digits').setAttribute('aria-label',digits.split('').join(' '));
+ show('compare');
+}
+function wire(dc){
+ const peer=pc;
+ if(channel||dc.label!=='drop'||dc.protocol!=='blooddrop.v2'||!dc.ordered||dc.maxRetransmits!=null||dc.maxPacketLifeTime!=null){
+    dc.close();fail('The other device requested an unsupported channel.');return;
+ }
+ channel=dc;channel.binaryType='arraybuffer';
+ const current=()=>!dead&&pc===peer&&channel===dc&&!stopped();
+ function dropped(reason){
+  if(!current())return;
+  if(phase==='connect')setupFailed('channel closed');
+  else lost(reason);
+ }
+ channel.onclose=()=>dropped('The other device disconnected.');
+ channel.onerror=()=>dropped('The connection was interrupted.');
+ channel.onmessage=e=>{if(current())(sender?senderMessage:incoming)(e)};
+ channel.bufferedAmountLowThreshold=4*16352;
+ channel.onbufferedamountlow=wakeSender;
+ function connected(){
+   if(!current()||completed||phase!=='connect')return;
+   clearInterval(setupTimer);
+   // Only the final writer retires the remote room. Its last POST may still be in flight.
+   if(online)retire(sender!==reversed);
+   closeCamera();el('zoom').close();hide('pair','dropzone','warning','reach');
+   el('offer').value='';el('answer').value='';
+   for(const id of ['qr','largeQR'])el(id).width=0;
+   compact();
+   el('state').textContent='Encrypted · DTLS';el('foot').textContent='Direct WebRTC';
+   reportPath();
+   pc.sctp?.transport?.iceTransport?.addEventListener('selectedcandidatepairchange',reportPath,{signal:scope.signal});
+   if(resuming()){resumeChannel();return}
+   setupEnded=performance.now();initialReversed=reversed;
+   phase=sender?'confirm':'approval';
+   try{if(sender||peerAnswer)identity()}catch{fail('The connection identity could not be verified.');return}
+   if(sender){
+      title('Check both screens',sync?'Only approve this device if the digits match. The receiver can accept future changes to this folder.':'Only send if the number below matches the receiving device.');
+      panel('Paired','Waiting for your approval');show('confirm','cancel');el('cancel').textContent='Cancel';
+      el('confirm').onclick=async()=>{
+        if(phase!=='confirm'||el('confirm').disabled)return;
+        if(sync){
+          el('confirm').disabled=true;
+          if(!await authorizeSync(sync,'confirm')||!current())return;
+        }
+        hide('compare','confirm');
+        if(queue){offerQueue();return}
+        phase='offered';
+        if(!send(JSON.stringify(meta)))return;
+        title('File offered','The receiver can accept, decline or resume a previous transfer.');
+        panel('Awaiting approval','No file bytes sent yet');watch(600000);
+      };
+   }else{
+      title('Connected',peerAnswer?'Wait for the sender to confirm the matching number.':'Waiting for the file offer.');
+      panel('Connected','Encrypted · WebRTC');show('cancel');el('cancel').textContent='Cancel';
+   }
+   watch(600000);
+ }
+ channel.onopen=connected;
+ if(channel.readyState==='open')connected();
+}
+function drawQR(value,targets=['qr','largeQR']){
+ const matrix=dropQR.encode(value,'raw',{ecc:'medium',border:4});
+ for(const key of targets){
+  const canvas=el(key),n=matrix.length,m=8;
+  canvas.width=canvas.height=n*m;const ctx=canvas.getContext('2d');
+  ctx.fillStyle='white';ctx.fillRect(0,0,n*m,n*m);ctx.fillStyle='#180d13';
+  for(let y=0;y<n;y++)for(let x=0;x<n;x++)if(matrix[y][x])ctx.fillRect(x*m,y*m,m,m);
+ }
+}
+function decodeImage(source,width,height){
+ const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+ const scale=Math.min(1,1024/Math.max(width,height));
+ canvas.width=Math.round(width*scale);canvas.height=Math.round(height*scale);
+ ctx.drawImage(source,0,0,canvas.width,canvas.height);
+ return dropQR.decode(ctx.getImageData(0,0,canvas.width,canvas.height));
+}
+function readCode(value){
+ if(online&&!sender){
+   useScannedCode(value);return;
+ }
+ if(typeof value!=='string'||value.length>16384||!value.startsWith(sender?'BD8O.':'BD8A.'))throw Error();
+ el('answer').value=value;closeCamera();el('join').focus();
+ warn('Code scanned. Choose Connect to use it.');
+}
+el('qrButton').onclick=()=>el('zoom').showModal();
+el('closeZoom').onclick=()=>el('zoom').close();
+el('closeCam').onclick=closeCamera;
+el('camera').oncancel=closeCamera;
+el('scan').onclick=async()=>{
+ if(dead||camera)return;
+ el('camera').showModal();el('cameraInfo').textContent='Point your camera at the other screen.';
+ // Permission and playback can settle after a different scan has opened.
+ const session=camera={};
+ try{
+  const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280}},audio:false});
+  if(camera!==session){stream.getTracks().forEach(t=>t.stop());return}
+  session.stream=stream;const video=el('view');video.srcObject=stream;await video.play();
+  if(camera!==session)return;
+  let last=0;
+  function frame(now){
+   if(camera!==session)return;
+   if(video.videoWidth&&now-last>180){
+    last=now;
+    try{readCode(decodeImage(video,video.videoWidth,video.videoHeight));return}catch{}
+   }
+   session.frame=requestAnimationFrame(frame);
+  }
+  session.frame=requestAnimationFrame(frame);
+ }catch{
+   if(camera!==session)return;
+   stopVideo();
+   el('cameraInfo').textContent='Camera unavailable. Use a photo of the code or paste the text instead.';
+ }
+};
+el('photo').onclick=()=>{
+ if(!camera)return;
+ camera.photo={};el('photoFile').click();
+};
+el('photoFile').onchange=async()=>{
+ const input=el('photoFile'),file=input.files[0],photo=camera?.photo;input.value='';
+ if(!file||!photo)return;
+ let image;
+ try{
+  if(file.size>12582912||!/^image\/(png|jpeg|webp)$/.test(file.type))throw Error();
+  image=await createImageBitmap(file);
+  if(camera?.photo===photo)readCode(decodeImage(image,image.width,image.height));
+ }catch{if(camera?.photo===photo)el('cameraInfo').textContent='Use a clear PNG or JPEG of the other device’s BloodDrop code.'}
+ finally{image?.close()}
+};
+async function codec(bytes,compress){
+ const transform=compress?new CompressionStream('deflate'):new DecompressionStream('deflate');
+ const reader=new Blob([bytes]).stream().pipeThrough(transform).getReader();
+ const chunks=[];let n=0;
+ for(;;){
+   const part=await reader.read();if(part.done)break;
+   n+=part.value.length;if(n>12288){await reader.cancel();throw Error()}
+   chunks.push(part.value);
+ }
+ return new Uint8Array(await new Blob(chunks).arrayBuffer());
+}
+/*DIRECT_CANDIDATES*/
+// Local-only metrics. Do not retain connection stats, addresses or file identifiers.
+let pathKind='unavailable',rtt=null,changes=0,reportStart=null,initialBytes=0,reportTimer,finishedReport;
+let gathered,gatherTimedOut=false;
+let setupTimer,checks,firstAttempt,setupStarted,setupEnded,attemptStarted,retryStarted;
+let pathResponded=false;
+function setupTiming(){
+ if(setupStarted===undefined)return {};
+ const end=setupEnded??performance.now();
+ const timing={setup_ms:Math.round(end-setupStarted)};
+ if(retryStarted!==undefined)timing.retry_ms=Math.round(end-retryStarted);
+ return timing;
+}
+function directCounts(sdp){
+ const counts={host:0,srflx:0,excluded_udp:0};
+ for(const line of sdp.split(/\r?\n/)){
+  if(!/^a=candidate:/i.test(line))continue;
+  const f=line.trim().split(/\s+/);
+  if(candidateAllowed(line))counts[f[7]]++;
+  else if(f[2]?.toLowerCase()==='udp')counts.excluded_udp++;
+ }
+ return counts;
+}
+// Only the initial answerer can observe the one-way pattern that justifies
+// switching roles early. Keep a transient stats key to avoid mixing pairs.
+// Never export keys, addresses or signaling data in a report.
+function trackSetup(peer,r){
+ clearInterval(setupTimer);
+ attemptStarted=performance.now();
+ const observe=sender&&!reversed&&internet&&!gatherTimedOut&&gathered?.srflx>0&&
+    directCounts(peer.remoteDescription?.sdp||'').srflx>0;
+ let reading=false,lastPair;
+ function resetProbe(){lastPair=undefined;flow?.oneWay(0,null)}
+ setupTimer=setInterval(async()=>{
+  if(reading||peer!==pc||phase!=='connect')return;
+  reading=true;
+  try{
+   const stats=await peer.getStats();
+   if(peer!==pc||phase!=='connect')return;
+   const totals={pairs:0,nominated:0};
+   let candidate,key,complete=true;
+   for(const [id,item] of stats){
+    if(item.type==='transport'&&item.selectedCandidatePairId)pathResponded=true;
+    if(item.type!=='candidate-pair')continue;
+    totals.pairs++;
+    if(item.nominated)totals.nominated++;
+    if(item.state==='succeeded'||item.responsesReceived>0||item.selected)pathResponded=true;
+    for(const field of ['requestsSent','responsesReceived','requestsReceived','responsesSent']){
+     const n=item[field];
+     if(Number.isInteger(n)&&n>=0&&n<=0xffffffff)totals[field]=(totals[field]||0)+n;
+     else complete=false;
+    }
+    if(item.state==='in-progress'&&item.requestsSent&&item.requestsReceived&&item.responsesSent){
+     if(candidate)complete=false;
+     candidate=item;key=id;
+    }
+   }
+   checks=totals;
+   if(!observe||pathResponded)return;
+   const transport=peer.sctp?.transport;
+   if(!complete||!candidate||!key||document.hidden||navigator.onLine===false||
+      peer.connectionState!=='connecting'||peer.iceConnectionState!=='checking'||
+      transport?.state!=='new'||transport.iceTransport?.getSelectedCandidatePair?.()){
+    resetProbe();return;
+   }
+   if(key!==lastPair)resetProbe();
+   lastPair=key;
+   const ms=Math.floor(performance.now()-attemptStarted);
+   // A speculative switch must still have a full signaling window left.
+   if(flow.oneWay(ms,candidate)&&pairing(r,peer)&&r.expires-Date.now()>=45000)
+    reverseOnFailure('one-way ICE checks');
+  }catch{if(observe&&peer===pc)resetProbe()}finally{reading=false}
+ },observe?1000:2000);
+}
+function setupSnapshot(cause){
+ const local=gathered??directCounts(pc.localDescription?.sdp||'');
+ const remote=directCounts(pc.remoteDescription?.sdp||'');
+ const dtls=pc.sctp?.transport;
+ const checking_ms=attemptStarted===undefined?undefined:Math.round(performance.now()-attemptStarted);
+ return {cause,checking_ms,role:dtls?.iceTransport?.role||'unknown',peer:pc.connectionState,
+    ice:pc.iceConnectionState,dtls:dtls?.state||'unknown',sctp:pc.sctp?.state||'unknown',
+    channel:channel?.readyState||'absent',gather_timed_out:gatherTimedOut,local,remote,checks};
+}
+function replacePeer(){
+ const replacement=createPeer();
+ attemptStarted=undefined;pathResponded=false;
+ clearInterval(setupTimer);clearTimeout(disconnect);clearTimeout(timer);
+ const old=pc;
+ pc=replacement;channel=null;
+ old.close();
+ gathered=undefined;gatherTimedOut=false;checks=undefined;
+}
+function retryPeer(cause){
+ if(!resuming()){
+  firstAttempt=setupSnapshot(cause);
+  retryStarted=performance.now();
+ }
+ replacePeer();reversed=true;
+ warn('');compact();panel('Second attempt','Direct WebRTC');
+ title('Trying the other direction…','The sender and receiver stay the same. Keep both screens open.');
+}
+function reportSetup(stage,cause){
+ if(finishedReport)return;
+ const snapshot=setupSnapshot(cause),{local,remote}=snapshot;
+ finishedReport={direction:sender?'send':'receive',status:'stopped',stage,bytes:0,
+   discovery:internet?'stun':'host only',reversed,first_attempt:firstAttempt,...setupTiming(),...snapshot};
+ const describe=c=>c.host+' host, '+c.srflx+' mapped';
+ el('metrics').textContent=(reversed?'Second attempt · ':'')+cause+'. This device · '+describe(local)+'. Peer · '+describe(remote)+'. ICE · '+pc.iceConnectionState;
+ show('result');
+}
+function beginReport(offset){
+ if(reportStart===null){reportStart=performance.now();initialBytes=offset}
+ clearInterval(reportTimer);
+ reportTimer=setInterval(reportPath,3000);
+ reportPath();
+}
+function finishReport(status){
+ clearInterval(reportTimer);
+ if(finishedReport||reportStart===null)return;
+ const elapsed=Math.max(1,Math.round(performance.now()-reportStart));
+ const verified=sync?.active?sync.bytes:queue?.done||0;
+ const bytes=verified+Math.max(0,(sender?(status==='verified'?sent:confirmed):received)-initialBytes);
+ const rate=Math.round(bytes*8/elapsed)/1000;
+ finishedReport={direction:sender?'send':'receive',status,bytes,elapsed_ms:elapsed,mbps:rate,
+    candidate_types:pathKind,observed_changes:changes,rtt_ms:rtt,discovery:internet?'stun':'host only',
+    reversed:initialReversed,first_attempt:firstAttempt,...setupTiming(),
+    recoveries,recovery_ms:Math.round(recoveryTime)};
+ finishedReport.scan_ms=Math.round(scanMs);
+ finishedReport.scan_reads=scanReads;
+ if(sync?.active){
+  finishedReport.files=sync.files+(queue?queue.items.length-queue.index:0);
+  finishedReport.verified_files=sync.files;
+  finishedReport.skipped_files=0;
+ }else if(queue){
+  finishedReport.files=queue.items.length;
+  finishedReport.verified_files=queue.verified;
+  finishedReport.skipped_files=queue.skipped;
+ }
+ if(sender){
+  finishedReport.payload_reads=payloadReads;
+  finishedReport.peak_buffered=peakBuffered;
+  finishedReport.peak_unconfirmed=peakPending;
+ }
+ if(!sender){
+  finishedReport.storage=queue?.storage||storage;
+  if(status==='stopped')finishedReport.stage=stage;
+ }
+ el('metrics').textContent=size(bytes)+' · '+rate+' Mbit/s · '+pathKind+
+   (rtt===null?'':' · '+rtt+' ms RTT')+(initialReversed?' · reversed offer':'')+
+   (recoveries?' · reconnected '+recoveries+'×':'')+' · '+status;
+ show('result');
+}
+el('report').onclick=()=>{
+ if(!finishedReport)return;
+ const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(finishedReport,null,2)],{type:'application/json'}));
+ a.download='BloodDrop-report.json';document.body.append(a);a.click();a.remove();
+ setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+};
+async function reportPath(){
+ const peer=pc;
+ try{
+  const stats=await peer.getStats();
+  if(peer!==pc||dead||stopped())return;
+  for(const item of stats.values()){
+   if(item.type!=='transport'||!item.selectedCandidatePairId)continue;
+   const pair=stats.get(item.selectedCandidatePairId);
+   const types=[stats.get(pair?.localCandidateId)?.candidateType,stats.get(pair?.remoteCandidateId)?.candidateType];
+   if(types.includes('relay')){fail('Relayed connections are disabled.');return}
+   if(types.every(t=>['host','srflx','prflx'].includes(t))){
+     const kind=types.join(' / ');
+     if(pathKind!=='unavailable'&&kind!==pathKind)changes++;
+     pathKind=kind;
+     el('foot').textContent=types.every(t=>t==='host')?'Direct WebRTC':'Direct · NAT traversal';
+   }
+   if(Number.isFinite(pair?.currentRoundTripTime))rtt=Math.round(pair.currentRoundTripTime*1000);
+  }
+ }catch{}
+}
+async function display(sdp){
+ root.classList.add('pairing');
+ const clean=udpOnly(sdp);
+ const raw=btoa(clean);if(raw.length>16384)throw Error();
+ el('offer').value=sender?'BD8A.'+raw:raw;
+ hide('panelStatus','dropzone','art');show('exchange','pair');
+ el('panelLabel').textContent=sender?'Scan on the receiving device':'Scan on the sending device';
+ el('codeLabel').textContent=sender?'Your answer code':'Your receiving code';
+ if(!sender){
+  const check=fingerprint(clean).split(' ')[1].replaceAll(':','').slice(0,16).toUpperCase();
+  el('nativeCheck').textContent='For a command-line sender, compare receiver check '+check;
+  show('nativeCheck');
+ }
+ try{
+  let qr=(sender?'BD8A.':'BD8O.')+raw;
+  if(globalThis.CompressionStream){
+   const packed=await codec(new TextEncoder().encode(clean),true);
+   qr=(sender?'BD8A.':'BD8O.')+'z.'+btoa(String.fromCharCode(...packed));
+  }
+  drawQR(qr);show('qrArea');
+ }catch{panel('Copy your code','This code is too long for a QR image.')}
+ if(navigator.share)show('shareCode');
+}
+function safeSdp(value,type){
+ if(value.length>12288||!value.startsWith('v=0')||/[^\x20-\x7e\r\n]/.test(value))throw Error();
+ const lines=value.split(/\r?\n/);
+ if(lines.length>160||lines.filter(x=>x.startsWith('m=')).length!==1||
+    !lines.some(x=>/^m=application [1-9][0-9]{0,4} UDP\/DTLS\/SCTP webrtc-datachannel$/.test(x))||
+    !lines.includes(type==='offer'?'a=setup:actpass':'a=setup:active')&&!(type==='answer'&&lines.includes('a=setup:passive')))throw Error();
+ fingerprint(value);
+ for(const line of lines)if(/^a=candidate:/i.test(line)&&!candidateAllowed(line,true))throw Error();
+ return internet?value:udpOnly(value);
+}
+async function unpack(input){
+ let text=input.trim();
+ if(text.length>16384||!text)throw Error();
+ const kind=sender?'BD8O.':'BD8A.';
+ const appCode=text.startsWith(kind);
+ if(appCode)text=text.slice(kind.length);
+ let raw;
+ if(text.startsWith('z.')){
+   const packed=Uint8Array.from(atob(text.slice(2)),c=>c.charCodeAt(0));
+   raw=new TextDecoder('utf-8',{fatal:true}).decode(await codec(packed,false));
+ }else raw=atob(text);
+ const type=sender?'offer':'answer';
+ if(!sender)peerAnswer=appCode;
+ return {type,sdp:safeSdp(raw,type)};
+}
+async function gather(peer=pc){
+ if(peer.iceGatheringState!=='complete')await new Promise(done=>{
+  const finish=()=>{
+   clearTimeout(timeout);
+   peer.removeEventListener('icegatheringstatechange',check);
+   peer.removeEventListener('icecandidate',candidate);
+   done();
+  };
+  const check=()=>{if(peer.iceGatheringState==='complete')finish()};
+  const candidate=e=>{if(e.candidate===null)finish()};
+  const expire=()=>{gatherTimedOut=true;finish()};
+  // Signaling exchanges one snapshot. Give a slow STUN response one extra
+  // window only while discovery is ongoing and no usable mapping exists.
+  let timeout=setTimeout(()=>{
+   if(internet&&!directCounts(peer.localDescription?.sdp||'').srflx)timeout=setTimeout(expire,5000);
+   else expire();
+  },3000);
+  peer.addEventListener('icecandidate',candidate);
+  peer.addEventListener('icegatheringstatechange',check);check();
+ });
+ if(dead||peer!==pc||stopped()||peer.connectionState==='connected')return;
+ gathered=directCounts(peer.localDescription?.sdp||'');
+ if(internet&&!gathered.srflx){
+  warn('No mapped address was found. Trying the available direct addresses without a relay.');
+ }
+}
+let copied;
+el('copy').onclick=async()=>{
+ const field=el('offer');
+ try{
+  await navigator.clipboard.writeText(field.value);
+  warn('');el('copy').textContent='Copied';clearTimeout(copied);
+  copied=setTimeout(()=>el('copy').textContent=online?'Copy link':'Copy code',1800);
+ }catch{field.focus();field.select();warn('Selected. Use your device’s Copy command.')}
+};
+el('shareCode').onclick=async()=>{
+ const text=el('offer').value;
+ try{await navigator.share(online?{title:'Private BloodDrop invitation',url:text}:{title:'Private BloodDrop code',text})}
+ catch(error){if(error.name!=='AbortError')warn('Sharing unavailable. Use '+(online?'Copy link':'Copy code')+' instead.')}
+};
+el('answer').onkeydown=event=>{
+ if(event.key!=='Enter'||event.shiftKey||event.isComposing)return;
+ event.preventDefault();
+ if(!event.repeat&&!waiting&&!dead)el('join').click();
+};
+el('join').onclick=async()=>{
+ if(online&&!sender){await redeem();return}
+ if(waiting||dead)return;
+ waiting=true;el('join').disabled=true;warn('');
+ try{
+   const description=await unpack(el('answer').value);
+   if(dead)return;
+   await pc.setRemoteDescription(description);
+   el('answer').value='';hide('entry');
+   if(sender){
+     title('Return your code','Have the receiver scan this answer or send it back privately.');
+     await pc.setLocalDescription(await pc.createAnswer());await gather();
+     if(dead||phase!=='connect')return;
+     await display(pc.localDescription.sdp);
+   }else if(phase==='connect'){
+     hide('pair');compact();panel('Pairing','Checking the direct path');title('Connecting…','Keep both devices online.');
+   }
+   if(phase==='connect')watch(45000);
+ }catch{
+   if(!pc.remoteDescription){warn('That code could not be read. Use the other device’s latest code.');el('join').disabled=false;waiting=false}
+   else fail('The session could not start. Pair again with fresh codes.')
+ }
+};
+function pick(file){
+ if(!file||phase!=='idle'||dead||!flow)return;
+ if(!Number.isSafeInteger(file.size)||!file.name||/[\\/\u0000-\u001f\u202a-\u202e\u2066-\u2069]/.test(file.name)){
+   warn('Choose a file with a supported name and size.');return;
+ }
+ warn('');selected=file;meta={name:file.name,size:file.size};phase='connect';
+ displayFile(meta);beginPair();
+}
+function beginPair(){
+ root.classList.remove('compact');
+ panel('Ready to pair','Your files are still on this device.');
+ hide('install','reach','sample');show('reset','pair','entry');el('inputLabel').textContent='Receiving code';
+ title('Pair devices','Choose Receive on the other device. Scan its QR code or paste the receiving code here.');
+ listenForChannel(pc);
+ if(online){invite();return}
+ watch(600000);
+}
+el('choose').onclick=()=>el('source').click();
+el('sample').onclick=()=>{
+ if(!sender||phase!=='idle'||!flow)return;
+ const data=new Uint8Array(4194304);
+ for(let i=0;i<data.length;i+=65536)crypto.getRandomValues(data.subarray(i,i+65536));
+ pick(new File([data],'BloodDrop-test.bin',{type:'application/octet-stream'}));
+};
+el('help').title='Pairing and privacy';
+for(const ev of ['dragover','drop'])window.addEventListener(ev,e=>{
+ if(!e.dataTransfer?.types.includes('Files'))return;
+ e.preventDefault();
+ if(!sender||!['idle','draft'].includes(phase))return;
+ el('panel').classList.toggle('drag',ev==='dragover');
+ if(ev==='drop'){
+   dropFiles(e.dataTransfer).catch(()=>{if(!dead)selectionError()});
+ }
+},{signal:scope.signal});
+window.addEventListener('dragleave',e=>{if(!e.relatedTarget)el('panel').classList.remove('drag')},{signal:scope.signal});
+dispose=()=>{
+ if(dead)return;
+ if(sync)detachSync();
+ if(online)retire();
+ forgetSession();
+ clearInterval(reportTimer);clearInterval(setupTimer);dead=true;phase='stopped';clearTimeout(timer);clearTimeout(disconnect);
+ scope.abort();clearTimeout(landing);clearTimeout(copied);wakeSender();closeCamera();endPower();
+ if(url)URL.revokeObjectURL(url);
+ pc.close();discard();releaseQueue();
+};
+function suspend(){
+ if(!recovery||dead||stopped())return;
+ suspended=true;endPower();
+}
+function resumePage(){
+ if(dead)return false;
+ if(stopped())return !!url||hasCopies();
+ if(!recovery)return false;
+ const waking=suspended;
+ suspended=false;keepAwake();wakeSender();
+ if(resuming()){
+  if(flow&&!decision(recovery,reversed?2:1))giveUp('Connection recovery timed out.');
+  else if(recovery.waiting)resumeChannel();
+ }else if(channel?.readyState!=='open'||['failed','closed'].includes(pc.connectionState)){
+  lost('The connection was interrupted.');
+ }else if(pc.connectionState==='disconnected'){
+  if(!disconnect)grace(pc);
+ }else if(waking&&phase!=='verify'&&!waitingForSave())watch(paused||localPause||remotePause?600000:60000);
+ return true;
+}
+restore=resumePage;
+window.addEventListener('pagehide',event=>{
+ if(event.persisted){
+  // A history entry can keep verified downloads, but cannot keep consent
+  // to watch a source or write new versions after navigation.
+  if(sync?.active){stopSync(true);return}
+  if(url||hasCopies()&&stopped())return;
+  if(recovery&&!stopped()){suspend();return}
+ }
+ dispose();
+},{signal:scope.signal});
+window.addEventListener('online',resumePage,{signal:scope.signal});
+document.addEventListener('freeze',suspend,{signal:scope.signal});
+document.addEventListener('resume',resumePage,{signal:scope.signal});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)resumePage()},{signal:scope.signal});
+/*PLANS*/
+(async()=>{
+ if(!globalThis.bloodDropHash)throw Error();
+ if(sender){
+    el('choose').disabled=el('chooseFolder').disabled=el('draftStart').disabled=true;
+    try{flow=await engine()}catch{fail('Sending requires WebAssembly. Enable it in a trusted browser or choose Receive.');return}
+    el('choose').disabled=el('chooseFolder').disabled=el('draftStart').disabled=false;show('sample');
+    if(!('webkitdirectory' in el('folder')))hide('chooseFolder','addFolder');
+    if(Array.isArray(carry)&&!dead){draft(carry);launchQueue()}
+    else if(carry&&!dead)pick(carry);
+    return;
+ }
+ if(online){receiveInvite();return}
+ hide('dropzone');title('Receive a file','Creating a private code for this device…');
+ panel('Pairing','Preparing WebRTC');
+ wire(pc.createDataChannel('drop',{ordered:true,protocol:'blooddrop.v2'}));
+ const offer=await pc.createOffer();
+ await pc.setLocalDescription(offer);
+ if(standalone){
+   if(dead)return;
+   hide('install');show('reset');el('inputLabel').textContent='Sender’s answer';
+   await gather();if(dead)return;
+   title('Receive a file','Show the sender this QR code, then scan or paste their answer. Changing the network setting creates a fresh code.');
+   await display(pc.localDescription.sdp);
+   watch(600000);
+   return;
+ }
+ watch(30000);
+ if(token.length!==64)throw Error();
+ const res=await fetch('/session',{method:'POST',headers:{'Content-Type':'application/sdp','X-BloodDrop':token},body:offer.sdp,credentials:'omit',redirect:'error'});
+ if(!res.ok)throw Error();
+ await pc.setRemoteDescription({type:'answer',sdp:await res.text()});
+})().catch(()=>fail('This session could not start. Check browser support or request a fresh link.'));
+}
+/*INSTALL_SHELL*/
+window.addEventListener('pageshow',event=>{
+ if(event.persisted&&standalone&&!restore())openView('send');
+});
+openView(standalone&&!initialCode?'send':'receive');
+</script></body></html>
+"###
+
+priv const INSTALL_SHELL: str = r###"async function registerApp(){
+ try{return await navigator.serviceWorker?.register('./sw.js',{scope:'./'})}
+ catch{return null}
+}
+let appRegistration;
+if(location.protocol==='https:'||location.hostname==='localhost'||(hosted&&location.hostname==='127.0.0.1')){
+ if(!document.querySelector('link[rel="manifest"]')){
+  const touch=document.createElement('link');touch.rel='apple-touch-icon';touch.href='./icon-192.png';document.head.append(touch);
+  const manifest=document.createElement('link');manifest.rel='manifest';manifest.href='./manifest.webmanifest';document.head.append(manifest);
+ }
+ appRegistration=registerApp();
+}
+"###

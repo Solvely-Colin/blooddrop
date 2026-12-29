@@ -1,0 +1,39 @@
+namespace blooddrop.flow
+
+test "save notices require completed writes and permit a single pending close" {
+    let block = SYNC_BLOCK.to_u64()
+    let size = 5 * block + 1
+    assert sync_save_wait(.None, 0, size) == 0
+    assert sync_save_wait(.None, block - 1, size) == 0
+    assert sync_save_wait(.None, block, size) == 60000
+    assert sync_save_wait(.Some(block), 4 * block, size) == 60000
+    assert sync_save_wait(.Some(block), block, size) == 0
+    assert sync_save_wait(.Some(2 * block), block, size) == 0
+    assert sync_save_wait(.Some(block), size + 1, size) == 0
+    assert sync_save_wait(.Some(block), size, size) == 600000
+    assert sync_save_wait(.Some(size), size, size) == 0
+    assert sync_save_wait(.None, 0, 0) == 600000
+    assert sync_save_wait(.Some(0), 0, 0) == 0
+    assert sync_save_wait(.Some(4294967296), 4294967296 + block, MAX_SYNC_BYTES) == 60000
+}
+
+test "a new empty file is distinct from an unchanged empty file" {
+    let empty = FileVersion { size: 0, modified_ms: 0 }
+    assert sync_changed(.None, empty)
+    assert !sync_changed(.Some(empty), empty)
+}
+
+test "size changes and timestamp changes in either direction schedule a revision" {
+    let before = FileVersion { size: 4294967296, modified_ms: -1 }
+    assert sync_changed(.Some(before), FileVersion { size: 0, modified_ms: -1 })
+    assert sync_changed(.Some(before), FileVersion { size: 4294967297, modified_ms: -1 })
+    assert sync_changed(.Some(before), FileVersion { size: before.size, modified_ms: -2 })
+    assert sync_changed(.Some(before), FileVersion { size: before.size, modified_ms: 0 })
+    assert !sync_changed(.Some(before), before)
+}
+
+test "hidden pages scan less often and the automatic allowance spans more than four GiB" {
+    assert sync_interval(.Visible) == 5000
+    assert sync_interval(.Hidden) == 15000
+    assert MAX_SYNC_BYTES == 21474836480
+}

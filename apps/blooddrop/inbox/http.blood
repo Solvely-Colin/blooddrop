@@ -1,0 +1,167 @@
+namespace blooddrop
+
+// The HTTP endpoint carries only a challenge and authenticated descriptions.
+// The UDP peer and credentials are replaced for every accepted offer.
+priv const INBOX_HTTP: u16 = 8787
+priv const INBOX_UDP: u16 = 8788
+priv const INBOX_LOCAL: str = "127.0.0.1:8787"
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+priv struct DeviceOffer {
+    priv device: str
+    priv challenge: str
+    priv proof: str
+    priv offer: str
+}
+
+@derive(std.Json)
+priv struct DeviceAnswer {
+    priv answer: str
+    priv proof: str
+}
+
+/// Shared handoff from the bounded HTTP listener to one direct peer.
+pub struct InboxGate {
+    priv origin: str = ""
+    priv root: str = ""
+    priv page: str = ""
+    priv policy: str = ""
+    priv answer: str = ""
+    priv challenge: str = ""
+    priv expires: u64 = 0
+    priv attempts: u64 = 0
+    priv checking: Option<DeviceOffer> = .None
+    priv deadline: u64 = 0
+    priv decision: u16 = 0
+    priv response: str = ""
+    priv pending: Option<DeviceOffer> = .None
+}
+
+priv fn inbox_origin(host: str, origin: str, trusted: str) -> bool {
+    if host == INBOX_LOCAL && origin == "http://$INBOX_LOCAL" { return true }
+    !trusted.is_empty() && trusted == origin && (host == INBOX_LOCAL || origin == "https://$host")
+}
+
+priv fn authorized_offer(offer: DeviceOffer, challenge: str, key: str) -> bool {
+    if !digest_text(offer.device) || !digest_text(offer.proof) || !digest_text(challenge) ||
+        offer.challenge != challenge || offer.offer.is_empty() || offer.offer.len() > 65536 ||
+        !digest_text(key) || device_id(key) != offer.device { return false }
+    std.crypto.ct_eq(offer.proof, offer_mac(key, challenge, offer.offer))
+}
+
+// The request layer never opens a device file. The server checks one
+// pending proof per turn. Only an identical retry can collect its result.
+priv fn inbox_response(mut gate: InboxGate, route: u32,
+    bytes: [u8], now: u64) -> http.Response needs { std.sys.Random } {
+    if gate.pending is .Some(_) { return http.Response.empty(409) }
+    if route == 1 {
+        if bytes != b"{}" { return http.Response.empty(400) }
+        if now >= gate.expires {
+            let .Ok(random) = try std.sys.Random.bytes(32) else { return http.Response.empty(503) }
+            gate.challenge = std.enc.hex_str(random.view_of())
+            gate.expires = now + 120000
+            gate.attempts = 0
+        }
+        return http.Response.ok(gate.challenge.clone())
+    }
+    if now >= gate.expires { return http.Response.empty(409) }
+    let .Ok(hello) = try std.json.decode_bytes<DeviceOffer>(bytes) else { return http.Response.empty(400) }
+    if !digest_text(hello.device) || hello.challenge != gate.challenge || !digest_text(hello.proof) {
+        return http.Response.empty(403)
+    }
+    if now < gate.deadline && gate.checking is .Some(prior) {
+        if prior != hello { return http.Response.empty(409) }
+        if gate.decision == 0 { return http.Response.empty(202) }
+        gate.checking = .None
+        if gate.decision != 200 { return http.Response.empty(gate.decision) }
+        gate.pending = .Some(move hello)
+        return http.Response.ok(std.mem.replace(mut gate.response, "")).with_content_type("application/json")
+    }
+    if gate.attempts >= 60 { return http.Response.empty(429) }
+    gate.attempts += 1
+    gate.deadline = now + 5000
+    gate.decision = 0
+    gate.checking = .Some(move hello)
+    http.Response.empty(202)
+}
+
+priv fn approve_pending(mut gate: InboxGate, now: u64) -> bool needs { std.os.Libc } {
+    if gate.pending.is_some() { return true }
+    if now >= gate.deadline || now >= gate.expires {
+        gate.checking = .None
+        gate.response = ""
+        return false
+    }
+    if gate.decision != 0 { return false }
+    let .Some(hello) = gate.checking else { return false }
+    gate.decision = 403
+    let .Some(key) = trusted_device(gate.root, hello.device) else { return false }
+    defer std.text.zeroize(mut key)
+    if !authorized_offer(hello, gate.challenge, key) { return false }
+    gate.decision = 400
+    let .Ok(remote) = try webrtc.sdp.parse(hello.offer) else { return false }
+    if remote.mid != "0" || remote.setup != .ActPass || remote.send_limit(1024) < 256 ||
+        (try require_direct(remote)) is .Err(_) { return false }
+    let reply = DeviceAnswer { answer: gate.answer.clone(), proof: answer_mac(key, hello, gate.answer) }
+    gate.response = std.json.encode(reply)
+    gate.decision = 200
+    false
+}
+
+pub fn InboxGate.new() -> InboxGate { InboxGate {} }
+
+/// Wired by the Linux executable only. No filesystem routes or admin API.
+pub layer InboxEndpoint(move state: std.sync.Shared<std.sync.Mutex<InboxGate>>): http.App
+    needs { std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/api/inbox/challenge", 1)?
+        b.add(.Post, "/api/inbox/offer", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(error) { return blooddrop.signal.protect(move error) }
+        let .Some(host) = req.header("host") else { return blooddrop.signal.protect(http.Response.empty(403)) }
+        if req.query().len() != 0 { return blooddrop.signal.protect(http.Response.empty(403)) }
+        let route = req.route_id()
+        let body = req.body_bytes()
+        let origin = req.header("origin") ?? ""
+        let json = req.header("content-type") == .Some("application/json")
+        let reply = std.sync.Shared.with_mutex(state, { mut gate =>
+            if host != INBOX_LOCAL && gate.origin != "https://$host" {
+                http.Response.empty(403)
+            } else if route == 0 {
+                http.Response.ok(gate.page.clone()).with_content_type("text/html; charset=utf-8")
+                    .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+                    .with_header("Content-Security-Policy", gate.policy)
+            } else if !json || !inbox_origin(host, origin, gate.origin) {
+                http.Response.empty(403)
+            } else {
+                inbox_response(mut gate, route, body, now_ms())
+            }
+        })
+        blooddrop.signal.protect(move reply)
+    }
+}
+
+priv fn await_sender(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<InboxGate>>, answer: str)
+    -> DeviceOffer needs { http.App, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, Failure, http.RouteConflict } {
+    std.sync.Shared.with_mutex(state, { mut gate =>
+        gate.answer = answer.clone()
+        gate.expires = 0
+        gate.challenge = ""
+    })
+    let options = http.ServeOptions {
+        config: http.Config { max_body: 73728, max_chunked_wire: 78000 },
+        max_conns: 24, tick_ms: .Some(50), drain_ms: 500,
+    }
+    http.serve_on(listener, options, { _ =>
+        let ready = std.sync.Shared.with_mutex(state, { mut gate => approve_pending(mut gate, now_ms()) })
+        if ready { http.TickAction.Stop } else { http.TickAction.Continue }
+    })?
+    let item = std.sync.Shared.with_mutex(state, { mut gate => std.mem.replace(mut gate.pending, .None) })
+    let .Some(hello) = move item else { fail Failure.Cancelled }
+    move hello
+}

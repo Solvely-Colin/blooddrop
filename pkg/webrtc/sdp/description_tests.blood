@@ -1,0 +1,76 @@
+namespace webrtc.sdp
+
+priv fn example() -> Description {
+    Description {
+        session: 123, mid: "0", setup: .ActPass, fingerprint: dtls.Fingerprint { bytes: [171; 32] },
+        credentials: ice.Credentials { fragment: "abcd", password: "abcdefghijklmnopqrstuvwxyz" },
+        candidates: [], trickle: true,
+    }
+}
+
+test "round trip host, reflexive, relay and unresolved mDNS candidates" {
+    let offer = example()
+    offer.candidates.push(Candidate.parse("1 1 udp 2130706431 192.0.2.1 55000 typ host generation 0")?)
+    offer.candidates.push(Candidate.parse("2 1 UDP 100 2001:db8::7 5000 typ host")?)
+    offer.candidates.push(Candidate.parse("3 1 UDP 99 192.0.2.4 7001 typ srflx raddr 192.0.2.1 rport 55000")?)
+    offer.candidates.push(Candidate.parse("4 1 UDP 55 192.0.2.8 4001 typ relay raddr 0.0.0.0 rport 0")?)
+    offer.candidates.push(Candidate.parse("5 1 udp 4567 764aed31-aa23.local 6001 typ host")?)
+    offer.complete = true
+    let wire = offer.text()?
+    let parsed = parse(wire)?
+    assert parsed.trickle && parsed.complete && parsed.candidates.len() == 5
+    assert parsed.text()? == wire
+    assert parsed.candidates[1].endpoint(.None)?.address.is_v6()
+    assert parsed.candidates[3].endpoint(.None)?.kind == .Relay
+    assert (try parsed.candidates[4].endpoint(.None)) is .Err(.Candidate)
+    assert parsed.candidates[4].endpoint(.Some(.V4(std.sys.Ipv4Addr.LOCALHOST)))?.address.port() == 6001
+}
+
+test "offer and answer resolve opposite DTLS roles and bound the remote message size" {
+    let a = example()
+    let b = example()
+    b.fingerprint = dtls.Fingerprint { bytes: [5; 32] }
+    assert (try a.role(b)) is .Err(.Role)
+    b.setup = .Active
+    assert a.role(b)? == .Server && b.role(a)? == .Client
+    b.setup = .Passive
+    assert a.role(b)? == .Client && b.role(a)? == .Server
+    b.max_message_size = 0
+    assert b.send_limit(16384) == 16384
+    let text = b.text()?
+    let parsed = parse(text.replace("a=max-message-size:0\r\n", ""))?
+    assert parsed.send_limit(100000) == 65536
+    b.mid = "1"
+    assert (try a.role(b)) is .Err(.Role)
+    b.mid = "0"
+    b.fingerprint = a.fingerprint
+    assert (try a.role(b)) is .Err(.Role)
+}
+
+test "reject ambiguous security attributes and incompatible descriptions" {
+    let text = example().text()?
+    assert (try parse(text.replace("sha-256", "sha-1"))) is .Err(.Fingerprint)
+    assert (try parse(text.replace("AB:AB", "AF:1Z"))) is .Err(.Fingerprint)
+    assert (try parse(text.replace("a=fingerprint:", "a=unknown:"))) is .Err(.Missing)
+    assert (try parse(text.replace("a=setup:", "a=setup:active\r\na=setup:"))) is .Err(.Duplicate)
+    assert (try parse(text.replace("a=setup:", "a=fingerprint:bad\r\na=setup:"))) is .Err(.Duplicate)
+    assert (try parse(text.replace("a=ice-ufrag:", "a=ice-ufrag:qwer\r\na=ice-ufrag:"))) is .Err(.Duplicate)
+    assert (try parse(text.replace("BUNDLE 0", "BUNDLE 1"))) is .Err(.Syntax)
+    assert (try parse(text.replace("UDP/DTLS/SCTP", "DTLS/SCTP"))) is .Err(.Unsupported)
+    assert (try parse(text.replace("sctp-port:5000", "sctp-port:65536"))) is .Err(.Limit)
+    assert (try parse(text.replace("sctp-port:5000", "sctp-port:0"))) is .Err(.Syntax)
+    assert (try parse(text.replace("abcd", "abc"))) is .Err(.Credentials)
+    assert (try parse(std.text.repeat("a", 65537))) is .Err(.Limit)
+}
+
+test "never serialize line injection or malformed endpoints" {
+    let d = example()
+    d.credentials.password = "abcdefghijklmnopqrstuvwxyz\r\na=setup:passive"
+    assert (try d.text()) is .Err(.Credentials)
+    assert (try Candidate.parse("1 1 UDP 100 0.0.0.0 5000 typ host")) is .Err(_)
+    assert (try Candidate.parse("1 1 UDP 100 203.0.113.2 0 typ host")) is .Err(_)
+    assert (try Candidate.parse("1 1 UDP 100 example.com 5000 typ host")) is .Err(_)
+    assert (try Candidate.parse("1 1 TCP 100 203.0.113.2 5000 typ host")) is .Err(_)
+    assert (try Candidate.parse("1 1 UDP 100 203.0.113.2 5000 typ host\r\na=mid:1")) is .Err(_)
+    assert (try Candidate.parse("1 1 UDP 100 203.0.113.2 5000 typ relay raddr 1.2.3.4")) is .Err(_)
+}

@@ -1,0 +1,35 @@
+namespace blooddrop.web
+
+/// Continue a stored entry's IEEE CRC-32. Start each file with zero.
+@export("drop_zip_crc")
+pub fn zip_crc(previous: u32, bytes: [u8]) -> u32 {
+    std.hash.crc32_from(previous, bytes)
+}
+
+/// Returns the frame length, or zero on invalid metadata or insufficient space.
+/// The frame contains the local header length (u32 LE), then local and central
+/// headers. The browser retains ownership of the bytes between the two.
+@export("drop_zip_entry")
+pub fn zip_entry(name: [u8], size: u64, crc: u32, offset: u64, mut output: [u8]) -> u32 {
+    if name.len() > blooddrop.flow.MAX_PATH { return 0 }
+    let .Ok(path) = try std.text.from_utf8_slice(name) else { return 0 }
+    if !blooddrop.flow.valid_path(path) { return 0 }
+    let .Ok((local, central)) = try zip.stored_headers(path, size, crc, offset) else { return 0 }
+    let n = 4 + local.len() + central.len()
+    if n > output.len() { return 0 }
+    std.bytes.store_u32_le_slice(mut output, 0, local.len().to_u32())
+    for i in 0..local.len() { output[4 + i] = local[i] }
+    for i in 0..central.len() { output[4 + local.len() + i] = central[i] }
+    n.to_u32()
+}
+
+/// Encode the ZIP directory end at its absolute archive offset.
+/// Returns zero if the output is too small or the length would overflow.
+@export("drop_zip_end")
+pub fn zip_end(count: u32, size: u64, offset: u64, mut output: [u8]) -> u32 {
+    if count.to_u64() > blooddrop.flow.MAX_FILES { return 0 }
+    let .Ok(end) = try zip.directory_end(count.to_u64(), size, offset) else { return 0 }
+    if end.len() > output.len() { return 0 }
+    for i in 0..end.len() { output[i] = end[i] }
+    end.len().to_u32()
+}

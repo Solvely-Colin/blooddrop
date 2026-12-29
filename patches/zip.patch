@@ -1,0 +1,284 @@
+diff --git a/pkg/zip/README.md b/pkg/zip/README.md
+index 32ddb77b..3345c7bc 100644
+--- a/pkg/zip/README.md
++++ b/pkg/zip/README.md
+@@ -46,6 +46,13 @@ let wire = zip.Archive.to_bytes(out)
+   the entry's version-needed, `20` or `45` for ZIP64) and `external_attrs`, untouched compressed
+   bytes for existing entries, and ZIP64 records when count, central-directory size or offset
+   requires them.
++- `stored_headers(path, size, crc32, offset)` returns the local and central headers for a
++  stored payload kept outside the archive object. Supply the absolute local header offset,
++  exact length and IEEE CRC-32 (start at zero and update with `std.hash.crc32_from`).
++  Append the local header and payload for each entry, then all central headers in order.
++  Finish with `directory_end(count, size, offset)` using the central directory's byte length
++  and absolute starting offset. The caller owns path uniqueness and payload integrity.
++  These operations allocate only metadata and use the same ZIP64 rules as `Archive.to_bytes`.
+ 
+ ## Limits
+ 
+diff --git a/pkg/zip/segments_tests.blood b/pkg/zip/segments_tests.blood
+new file mode 100644
+index 00000000..01dde494
+--- /dev/null
++++ b/pkg/zip/segments_tests.blood
+@@ -0,0 +1,51 @@
++namespace zip
++
++test "stored segments match the ordinary archive writer including UTF-8 and empty entries" {
++    let archive = Archive.new()
++    let wire = Vec.new<u8>()
++    let directory = Vec.new<u8>()
++    for (name, text) in [("empty", ""), ("文書/é.txt", "line one\nline two"), ("tail.bin", "123456789")] {
++        archive.put(name, text, .Stored)?
++        let (local, central) = stored_headers(name, text.len(), std.hash.crc32(text), wire.len())?
++        wire.push_bytes(local.view_of())
++        wire.push_bytes(text)
++        directory.push_bytes(central.view_of())
++    }
++    let end = directory_end(3, directory.len(), wire.len())?
++    wire.push_bytes(directory.view_of())
++    wire.push_bytes(end.view_of())
++    assert wire == archive.to_bytes()
++    let parsed = Archive.from_bytes(wire.view_of())?
++    assert std.bytes.eq(parsed.bytes("文書/é.txt", Options.default())?.view_of(), b"line one\nline two")
++    assert parsed.bytes("empty", Options.default())?.is_empty()
++    assert directory_end(0, 0, 0)? == Archive.new().to_bytes()
++}
++
++test "stored segments switch to ZIP64 at the sentinel and use absolute locator offsets" {
++    let (local, central) = stored_headers("x", ZIP_MAX - 1, 42, ZIP_MAX - 1)?
++    assert local.len() == 31 && central.len() == 47
++    assert std.bytes.load_u32_le(local.view_of(), 18) == 0xffff_fffe
++    assert std.bytes.load_u32_le(central.view_of(), 42) == 0xffff_fffe
++    for n in [ZIP_MAX, ZIP_MAX + 1, 10000000000u64] {
++        let (big, far) = stored_headers("x", n, 42, n)?
++        assert big.len() == 51 && far.len() == 75
++        assert std.bytes.load_u32_le(big.view_of(), 18) == 0xffff_ffff
++        assert std.bytes.load_u64_le(big.view_of(), 35) == n
++        assert std.bytes.load_u64_le(big.view_of(), 43) == n
++        assert std.bytes.load_u32_le(far.view_of(), 42) == 0xffff_ffff
++        assert std.bytes.load_u64_le(far.view_of(), 51) == n
++        assert std.bytes.load_u64_le(far.view_of(), 59) == n
++        assert std.bytes.load_u64_le(far.view_of(), 67) == n
++        let (_, distant) = stored_headers("y", 0, 0, n)?
++        assert distant.len() == 59 && std.bytes.load_u64_le(distant.view_of(), 51) == n
++        let end = directory_end(2, 122, n)?
++        assert end.len() == 98 && std.bytes.load_u32_le(end.view_of(), 0) == SIG_ZIP64_EOCD
++        assert std.bytes.load_u64_le(end.view_of(), 48) == n
++        assert std.bytes.load_u32_le(end.view_of(), 56) == SIG_ZIP64_LOCATOR
++        assert std.bytes.load_u64_le(end.view_of(), 64) == n + 122
++    }
++    assert directory_end(65534, 0, 0)?.len() == 22
++    assert directory_end(65535, 0, 0)?.len() == 98
++    assert (try stored_headers("x", std.u64.MAX, 0, 0)) is .Err(.Malformed)
++    assert (try directory_end(1, 50, std.u64.MAX)) is .Err(.Malformed)
++}
+diff --git a/pkg/zip/zip.blood b/pkg/zip/zip.blood
+index b8c2ebc4..d6a5bbce 100644
+--- a/pkg/zip/zip.blood
++++ b/pkg/zip/zip.blood
+@@ -506,22 +506,49 @@ priv fn write_zip64_eocd_buf(mut out: buf<u8>, pos: u64, count: u64, cd_size: u6
+     std.bytes.store_u64_le_slice(mut buf, 40u64, cd_size)
+     std.bytes.store_u64_le_slice(mut buf, 48u64, cd_start)
+     std.bytes.store_u32_le_slice(mut buf, 56u64, SIG_ZIP64_LOCATOR)
+-    std.bytes.store_u64_le_slice(mut buf, 64u64, pos)
++    std.bytes.store_u64_le_slice(mut buf, 64u64, cd_start + cd_size)
+     std.bytes.store_u32_le_slice(mut buf, 72u64, 1u32)
+     out.copy_from_slice(pos, buf, 0u64, 76u64)
+     pos + 76u64
+ }
+ 
++// Writing headers needs only the metadata, even when the payload lives outside Blood.
++@derive(Copy)
++priv struct Header {
++    priv method: Method
++    priv crc32: u32
++    priv uncompressed_size: u64
++    priv compressed_size: u64
++    priv version_made_by: u16 = 0
++    priv external_attrs: u32 = 0
++}
++
++@inline
++priv fn header(entry: Entry) -> Header {
++    Header {
++        method: entry.method, crc32: entry.crc32, uncompressed_size: entry.uncompressed_size,
++        compressed_size: entry.raw_compressed.len(), version_made_by: entry.version_made_by,
++        external_attrs: entry.external_attrs,
++    }
++}
++
++@inline
++priv fn local_extra(big: bool) -> u32 { if big { 20 } else { 0 } }
++
++@inline
++priv fn central_extra(big: bool, distant: bool) -> u32 {
++    if big { if distant { 28 } else { 20 } } else if distant { 12 } else { 0 }
++}
++
+ @inline(always)
+ @overflow(wrap)
+-priv fn write_local_buf(mut out: buf<u8>, pos: u64, entry: Entry) -> u64 {
+-    let raw: [u8] = entry.raw_compressed.view_of()
+-    let compressed: u64 = raw.len()
++priv fn write_local_buf(mut out: buf<u8>, pos: u64, path: str, entry: Header) -> u64 {
++    let compressed: u64 = entry.compressed_size
+     let plain: u64 = entry.uncompressed_size
+     let big: bool = compressed >= ZIP_MAX || plain >= ZIP_MAX
+-    let extra: u32 = if big { 20u32 } else { 0u32 }
++    let extra = local_extra(big)
+     let w0: u64 = if big { 0x0800_002d_0403_4b50u64 } else { 0x0800_0014_0403_4b50u64 }
+-    let nlen: u64 = entry.path.len()
++    let nlen: u64 = path.len()
+     let buf: [u8; 30] = [0u8; 30]
+     std.bytes.store_u64_le_slice(mut buf, 0u64, w0)
+     std.bytes.store_u16_le_slice(mut buf, 8u64, method_code(entry.method))
+@@ -533,34 +560,24 @@ priv fn write_local_buf(mut out: buf<u8>, pos: u64, entry: Entry) -> u64 {
+     out.copy_from_slice(pos, buf, 0u64, 30u64)
+     let p: u64 = pos + 30u64
+     if nlen > 0u64 {
+-        out.copy_from_str(p, entry.path, 0u64, nlen)
++        out.copy_from_str(p, path, 0u64, nlen)
+         p += nlen
+     }
+-    if big { p = write_zip64_extra_buf(mut out, p, 20u16, true, false, plain, compressed, 0u64) }
+-    if compressed > 0u64 {
+-        out.copy_from_slice(p, raw, 0u64, compressed)
+-        p += compressed
+-    }
++    if big { p = write_zip64_extra_buf(mut out, p, extra.to_u16(), true, false, plain, compressed, 0u64) }
+     p
+ }
+ 
+ @inline(always)
+ @overflow(wrap)
+-priv fn write_central_buf(mut out: buf<u8>, pos: u64, entry: Entry, offset: u64) -> (u64, u64) {
+-    let compressed: u64 = entry.raw_compressed.len()
++priv fn write_central_buf(mut out: buf<u8>, pos: u64, path: str, entry: Header, offset: u64) -> (u64, u64) {
++    let compressed: u64 = entry.compressed_size
+     let plain: u64 = entry.uncompressed_size
+     let big: bool = compressed >= ZIP_MAX || plain >= ZIP_MAX
+     let distant: bool = offset >= ZIP_MAX
+     let version: u16 = if big || distant { 45u16 } else { 20u16 }
+     let made_by: u16 = if entry.version_made_by == 0u16 { version } else { entry.version_made_by }
+-    let extra: u32 = if big {
+-        if distant { 28u32 } else { 20u32 }
+-    } else if distant {
+-        12u32
+-    } else {
+-        0u32
+-    }
+-    let nlen: u64 = entry.path.len()
++    let extra = central_extra(big, distant)
++    let nlen: u64 = path.len()
+     let w0: u64 = SIG_CENTRAL.to_u64() | (made_by.to_u64() << 32u64) | (version.to_u64() << 48u64)
+     let buf: [u8; 46] = [0u8; 46]
+     std.bytes.store_u64_le_slice(mut buf, 0u64, w0)
+@@ -575,14 +592,46 @@ priv fn write_central_buf(mut out: buf<u8>, pos: u64, entry: Entry, offset: u64)
+     out.copy_from_slice(pos, buf, 0u64, 46u64)
+     let p: u64 = pos + 46u64
+     if nlen > 0u64 {
+-        out.copy_from_str(p, entry.path, 0u64, nlen)
++        out.copy_from_str(p, path, 0u64, nlen)
+         p += nlen
+     }
+     if extra != 0u32 { p = write_zip64_extra_buf(mut out, p, extra.to_u16(), big, distant, plain, compressed, offset) }
+-    let next_off: u64 = offset + 30u64 + nlen + (if big { 20u64 } else { 0u64 }) + compressed
++    let next_off: u64 = offset + 30u64 + nlen + local_extra(big).to_u64() + compressed
+     (p, next_off)
+ }
+ 
++/// Encode local and central headers for a stored payload supplied separately.
++/// The caller provides the exact payload size, CRC-32 and local header offset.
++/// Append each local header and payload, then the central headers in the same
++/// order, then [[directory_end]]. Only the headers are allocated.
++pub fn stored_headers(path: str, size: u64, crc32: u32, offset: u64) -> (Vec<u8>, Vec<u8>) fails { Error } {
++    check_entry_name(path)?
++    let big = size >= ZIP_MAX
++    let local_len = 30u64 + path.len() + local_extra(big).to_u64()
++    let central_len = 46u64 + path.len() + central_extra(big, offset >= ZIP_MAX).to_u64()
++    if offset > std.u64.MAX - local_len || size > std.u64.MAX - local_len - offset { fail .Malformed }
++    let info = Header { method: .Stored, crc32, uncompressed_size: size, compressed_size: size }
++    let local = Vec.with_capacity<u8>(local_len)
++    let central = Vec.with_capacity<u8>(central_len)
++    let _ = write_local_buf(mut local.items, 0, path, info)
++    let _ = write_central_buf(mut central.items, 0, path, info, offset)
++    (local, central)
++}
++
++priv fn footer_size(count: u64, cd_len: u64, data_len: u64) -> u64 {
++    if count >= 65_535 || data_len >= ZIP_MAX || cd_len >= ZIP_MAX { 98 } else { 22 }
++}
++
++/// Encode the final records after a separately supplied central directory.
++/// The byte size and starting offset refer to the central directory alone.
++pub fn directory_end(count: u64, size: u64, offset: u64) -> Vec<u8> fails { Error } {
++    let len = footer_size(count, size, offset)
++    if offset > std.u64.MAX - len || size > std.u64.MAX - len - offset { fail .Malformed }
++    let out = Vec.with_capacity<u8>(len)
++    write_end(mut out.items, 0, count, size, offset)
++    out
++}
++
+ /// Serialize the archive deterministically: fixed UTF-8 flag, fixed DOS timestamp, central-
+ /// directory order, preserved `version_made_by` (`0` emits version-needed) and `external_attrs`,
+ /// and exact stored raw compressed payloads. ZIP64 records are emitted when the count,
+@@ -598,32 +647,34 @@ pub fn Archive.to_bytes(archive: Archive) -> Vec<u8> {
+         let big: bool = compressed >= ZIP_MAX || plain >= ZIP_MAX
+         let distant: bool = data_len >= ZIP_MAX
+         let nlen: u64 = items[i].path.len()
+-        let lextra: u64 = if big { 20u64 } else { 0u64 }
+-        let cextra: u64 = if big {
+-            if distant { 28u64 } else { 20u64 }
+-        } else if distant {
+-            12u64
+-        } else {
+-            0u64
+-        }
+-        data_len += 30u64 + nlen + lextra + compressed
+-        cd_len += 46u64 + nlen + cextra
++        data_len += 30u64 + nlen + local_extra(big).to_u64() + compressed
++        cd_len += 46u64 + nlen + central_extra(big, distant).to_u64()
+     }
+-    let need_z64: bool = count >= 65_535u64 || data_len >= ZIP_MAX || cd_len >= ZIP_MAX
+-    let total: u64 = data_len + cd_len + 22u64 + (if need_z64 { 76u64 } else { 0u64 })
++    let total: u64 = data_len + cd_len + footer_size(count, cd_len, data_len)
+     let out: Vec<u8> = Vec.with_capacity<u8>(total)
+     let pos: u64 = 0u64
+     for i in 0u64..count {
+-        pos = write_local_buf(mut out.items, pos, items[i])
++        pos = write_local_buf(mut out.items, pos, items[i].path, header(items[i]))
++        let raw = items[i].raw_compressed.view_of()
++        if raw.len() > 0 {
++            out.items.copy_from_slice(pos, raw, 0, raw.len())
++            pos += raw.len()
++        }
+     }
+     let off: u64 = 0u64
+     for i in 0u64..count {
+-        let (np, no) = write_central_buf(mut out.items, pos, items[i], off)
++        let (np, no) = write_central_buf(mut out.items, pos, items[i].path, header(items[i]), off)
+         pos = np
+         off = no
+     }
+-    if need_z64 {
+-        pos = write_zip64_eocd_buf(mut out.items, pos, count, cd_len, data_len)
++    write_end(mut out.items, pos, count, cd_len, data_len)
++    out
++}
++
++priv fn write_end(mut out: buf<u8>, start: u64, count: u64, cd_len: u64, data_len: u64) {
++    let pos = start
++    if footer_size(count, cd_len, data_len) > 22 {
++        pos = write_zip64_eocd_buf(mut out, pos, count, cd_len, data_len)
+     }
+     let n: u16 = if count >= 65_535u64 { 65_535u16 } else { count.to_u16() }
+     let eocd: [u8; 22] = [0u8; 22]
+@@ -632,6 +683,5 @@ pub fn Archive.to_bytes(archive: Archive) -> Vec<u8> {
+     std.bytes.store_u16_le_slice(mut eocd, 10u64, n)
+     std.bytes.store_u32_le_slice(mut eocd, 12u64, zip_narrow(cd_len))
+     std.bytes.store_u32_le_slice(mut eocd, 16u64, zip_narrow(data_len))
+-    out.items.copy_from_slice(pos, eocd, 0u64, 22u64)
+-    out
++    out.copy_from_slice(pos, eocd, 0u64, 22u64)
+ }

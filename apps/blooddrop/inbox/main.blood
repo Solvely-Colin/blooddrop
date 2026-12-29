@@ -1,0 +1,22 @@
+namespace blooddrop.inbox
+
+/// A Linux WebRTC receiver independent of the desktop launcher.
+pub fn main() -> u8 {
+    let gate = std.sync.Shared.new_mutex(blooddrop.InboxGate.new())
+    defer std.sync.Shared.release_mutex(move gate)
+    provide { std.sys.Host, std.os.Libc, dtls.openssl.Sys, blooddrop.InboxEndpoint(gate.share()) } {
+        let args = std.os.args()
+        let custom = std.sys.Env.var("BLOOD_INBOX_SIGNAL")
+        let overridden = custom.is_some()
+        let origin = custom ?? "https://blooddrop.app"
+        let client = http.ClientReactorConfig {
+            allow_http: origin.starts_with("http://127.0.0.1:"), allow_private_ips: overridden,
+            max_head_bytes: 16384, max_stream_body_bytes: .Some(16384),
+            max_idle_per_host: 1, max_idle_total: 1,
+        }
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.openssl.Sys, tls.openssl.Live,
+            http.ClientTls.Provider, http.Client.ReactorWithTls(client) } {
+            blooddrop.inbox_command(args.view_of(), gate, origin)
+        }
+    }
+}

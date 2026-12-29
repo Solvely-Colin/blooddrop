@@ -1,0 +1,21 @@
+namespace blooddrop.installer
+
+test "the installer prepares a verified payload before changing a managed installation" {
+    let bytes = b"sample"
+    let script = installer(bytes)
+    let expected = std.enc.hex_32(std.crypto.sha256(bytes))
+    assert script.contains("expected='$expected  -'")
+    assert script.contains("\nc2FtcGxl\nBLOODDROP_PAYLOAD\n")
+    assert !script.contains("INBOX_DIGEST")
+    let lock = script.find("flock -n 9")?
+    let check = script.find(r"old=$(sha256sum")?
+    let probe = script.find(" --version ||")?
+    let transition = script.find(r#"mv -Tf -- "$tmp/transition" "$owner""#)?
+    let switch = script.find(r#"mv -Tf -- "$tmp/inbox" "$dest""#)?
+    let finish = script.find_from(r#"mv -Tf -- "$tmp/sum" "$owner""#, switch)?
+    assert lock < check
+    assert check < probe
+    assert probe < transition
+    assert transition < switch
+    assert finish < script.find("exec 9<&-")?
+}
