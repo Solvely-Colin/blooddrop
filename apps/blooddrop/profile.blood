@@ -12,15 +12,6 @@ priv enum Profile {
 priv const STUN_HOST: str = "stun.cloudflare.com"
 priv const STUN_PORT: u16 = 3478
 
-// The independent build needs no brand assets, font host or install routes.
-priv const PAPER_PLANE: str = r###"<svg viewBox="0 0 480 480" width="100%" height="100%" aria-hidden="true">
-<g transform="rotate(-22 240 240)" stroke="#211b18" stroke-width="9" stroke-linejoin="round">
-<path fill="#ffca3a" d="M46 74 445 232 146 393 161 258Z"/>
-<path fill="#fff9e9" d="M46 74 445 232 161 258Z"/>
-<path fill="#e83824" d="M161 258 445 232 201 298 146 393Z"/>
-<path fill="#ffe29c" d="M201 298 445 232 300 372Z"/>
-</g></svg>"###
-
 priv const LOCAL_TOOLS: str = r###"
 const shortcuts=null;
 const toolsAllowed=()=>sender&&!dead;
@@ -50,21 +41,17 @@ priv fn page_template(profile: Profile) -> str {
         .replace("<!--PUBLISH-->", "")
         .replace("<!--PICKUP-->", "")
         .replace("<!--SHORTCUT_BUTTON-->", "")
-        .replace("/*PLANS_STYLE*/", if paired { "$PRO_TOOLS_STYLE$SYNC_STYLE" } else { "" })
         .replace("/*PLANS*/", if paired { "$LOCAL_TOOLS$SYNC_FILES$sync" } else { "" })
         .replace("/*INVITATIONS*/", if paired { invite_script("return false;") } else { "" })
 }
 
-priv fn browser_page(template: str, illustration: str, typeface: str) -> str {
-    let page = template.replace("/*TYPEFACE*/", typeface).replace("/*STYLE*/", STYLE)
-        .replace("<!--ILLUSTRATION-->", illustration)
+/// The pairing server hashes this exact page. All fonts and pictures
+/// travel with the client so a private install needs no asset origin.
+pub fn self_hosted_page() -> str {
+    let page = page_template(.SelfHosted)
         .replace("/*QUEUE*/", QUEUE).replace("/*ARCHIVE*/", ARCHIVE)
         .replace("STUN_ENDPOINT", "stun:$STUN_HOST:$STUN_PORT")
         .replace("/*QR_PROVIDER*/", QR_SCRIPT)
-    browser_flow(page)
-}
-
-/// The self-contained browser page for an independent pairing service.
-pub fn self_hosted_page() -> str {
-    browser_page(page_template(.SelfHosted), PAPER_PLANE, "")
+        .replace("/*SCENERY*/", SCENERY)
+    browser_flow(page).replace("/*STYLE*/", "$TYPEFACE${scenery_style()}$STYLE")
 }

@@ -1,6 +1,6 @@
 namespace blooddrop
 
-priv const INBOX_VERSION: str = "blooddrop-inbox 0.28.0"
+priv const INBOX_VERSION: str = "blooddrop-inbox 0.29.0"
 
 priv fn inbox_child(parent: std.os.DirFd, name: str, private: bool) -> std.os.DirFd
     needs { std.os.Libc } fails { Failure, std.os.Errno } {

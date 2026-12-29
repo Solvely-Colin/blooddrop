@@ -2,11 +2,11 @@
 
 # BloodDrop Community
 
-**[Download v0.28.0](https://github.com/Solvely-Colin/blooddrop/releases/tag/v0.28.0)** · [Setup guide](https://blooddrop.app/help/) · [Watch Special Delivery](https://blooddrop.app/#film) · [About the project](https://blooddrop.app/about/)
+**[Download v0.29.0](https://github.com/Solvely-Colin/blooddrop/releases/tag/v0.29.0)** · [Setup guide](https://blooddrop.app/help/) · [Watch Special Delivery](https://blooddrop.app/#film) · [About the project](https://blooddrop.app/about/)
 
 Move files directly between two browsers, or send them from a phone to a Linux inbox. You run the pairing service. The service passes temporary connection messages between devices. File bytes travel over an encrypted WebRTC data channel, and the receiver verifies the complete file with SHA-256.
 
-**Experimental · MIT · Linux x86-64 and Windows x64**
+**Experimental · MIT software · Windows x64, macOS on Apple Silicon, Linux x86-64 and ARM64**
 
 Community includes one-way Auto Sync on your own server. You do not need a license key, a subscription or a hosted BloodDrop account. You supply the infrastructure. Start with a small test file and keep both devices online.
 
@@ -22,9 +22,16 @@ Both peers must be online with a direct network path. There is no file relay, of
 
 ## Get started
 
-Download the [Windows x64 ZIP](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/BloodDrop-Windows-x64.zip), [Linux desktop archive](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/BloodDrop-Linux-x86_64.tar.gz) or [Linux Inbox kit with Docker](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/BloodDrop-Inbox-Linux-x86_64.zip). Verify the [checksums](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/SHA256SUMS) before extracting. The releases are experimental and unsigned.
+Choose the archive for the computer running the pairing server.
 
-On Windows, run `.\blooddrop-signal.exe index.html 8787` in the extracted desktop folder. On Linux use the command below. Then [try two tabs](#send-a-test-file-between-two-tabs). For a headless server follow the [Inbox installer instructions](https://blooddrop.app/help/#inbox).
+- [Windows x64 ZIP](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.29.0/BloodDrop-Windows-x64.zip)
+- [macOS for Apple Silicon](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.29.0/BloodDrop-macOS-arm64.tar.gz)
+- [Linux x86-64 with Inbox](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.29.0/BloodDrop-Linux-x86_64.tar.gz)
+- [Linux ARM64 with Inbox](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.29.0/BloodDrop-Linux-arm64.tar.gz)
+
+Verify the [checksums](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.29.0/SHA256SUMS) before extracting. The releases are experimental and unsigned.
+
+On Windows, run `.\blooddrop-signal.exe index.html 8787` in the extracted desktop folder. On Linux and macOS use the command below. Phones and tablets use a browser through your own HTTPS origin. Then [try two tabs](#send-a-test-file-between-two-tabs). For a headless server follow the [Inbox instructions](INBOX.md). The one-command installer is for Linux x86-64 only. On ARM64 run the included binary directly.
 
 ## Build once
 
@@ -76,4 +83,4 @@ If BloodDrop saves you time, you can [support Colin’s open-source projects on 
 
 ## License
 
-See the [MIT license](LICENSE), [third-party notices and browser bundle recipes](notices/README.md), and the [pinned Blood license](notices/LICENSE). Retain applicable notices when redistributing source or generated artifacts. The repository uses neutral artwork. It includes no rights to separate website illustrations or a paid hosted service.
+See the [MIT license](LICENSE), [third-party notices and browser bundle recipes](notices/README.md), [illustration notes](notices/ARTWORK.md) and the [pinned Blood license](notices/LICENSE). Retain applicable notices when redistributing source or generated artifacts.

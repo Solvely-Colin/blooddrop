@@ -67,6 +67,21 @@ test "inbox challenges expire and the first accepted offer consumes its slot" {
     }
 }
 
+test "both Inbox views embed their artwork and type without loading extra resources" {
+    for page in [inbox_page(), phone_page()] {
+        assert std.text.count(page, "<style>") == 1
+        assert std.text.count(page, "<script>") == 1
+        assert std.text.count(page, "data:image/webp;base64,") == 2
+        assert std.text.count(page, "data:font/woff2;base64,") == 2
+        assert page.contains(courier())
+        assert page.contains("label id=\"fileLabel\" for=\"pick\"")
+        assert page.contains("id=\"status\" role=\"status\" aria-live=\"polite\"")
+        for marker in ["<!--COURIER-->", "LANDSCAPE_IMAGE", "/*TYPEFACE*/", "/art/", "fonts.googleapis.com"] {
+            assert !page.contains(marker)
+        }
+    }
+}
+
 test "inbox sender shares browser flow and keeps file data off HTTP" {
     let page = inbox_page()
     assert blooddrop.signal.page_policy(page).is_some()

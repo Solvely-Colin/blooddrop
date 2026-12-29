@@ -1,4 +1,4 @@
-# Build BloodDrop Community 0.28.0
+# Build BloodDrop Community 0.29.0
 
 This tree contains the application sources, new Blood packages and three patches to existing upstream files. Use a clean Linux x86-64 environment for the full build.
 
@@ -9,7 +9,7 @@ This tree contains the application sources, new Blood packages and three patches
 - A current system CA bundle for HTTPS signaling. A container also needs working resolver configuration.
 - A private, writable build directory. Do not put keys or incoming media in this tree.
 
-The reference build used Ubuntu 26.04.1 x86-64 and Clang 21.1.8. The standard build uses the reviewed embedded browser module. Rebuilding that module separately requires LLVM `wasm-ld`.
+The reference build used Ubuntu 26.04.1 x86-64 and Clang 21.1.8. The standard build uses the reviewed embedded browser module. Rebuilding that module separately requires LLVM `wasm-ld`. The [platform matrix](RELEASING.md#platforms) describes the desktop kits and the shared page.
 
 ## Prepare the workspace
 
@@ -57,7 +57,7 @@ cd ..
 ./blooddrop-inbox phone-page > inbox.html
 ```
 
-Check for `blooddrop-inbox 0.28.0`. For a local smoke test, run `./blooddrop-signal index.html 8787` and follow the [two-tab test](README.md#send-a-test-file-between-two-tabs). The separate command `./blooddrop-signal inbox inbox.html 8789` starts the [Inbox companion](INBOX.md#pair-a-phone). Both listeners bind to loopback.
+Check for `blooddrop-inbox 0.29.0`. For a local smoke test, run `./blooddrop-signal index.html 8787` and follow the [two-tab test](README.md#send-a-test-file-between-two-tabs). The separate command `./blooddrop-signal inbox inbox.html 8789` starts the [Inbox companion](INBOX.md#pair-a-phone). Both listeners bind to loopback.
 
 ## Optional outputs
 
@@ -75,7 +75,7 @@ For browser-module verification, follow the [asset recipes and expected digests]
 
 ## Packaging notices
 
-The patched workspace's `blood/LICENSE` covers upstream Blood. Use the combined [project license](LICENSE) for the package and keep the upstream and [dependency notices](notices/README.md). For a standalone installer, include the project and hash adapter notices as comments before the payload. Run from the community root with a freshly built installer generator and receiver.
+The patched workspace's `blood/LICENSE` covers upstream Blood. Use the combined [project license](LICENSE) for the package and keep the entire [notices directory](notices/README.md), including the artwork terms and both font licenses. For a standalone Linux x86-64 installer, include the notices as comments before the payload. Run from the community root with a freshly built installer generator and receiver.
 
 ```bash
 ./blooddrop-installer blooddrop-inbox > install.raw.sh
@@ -83,8 +83,10 @@ The patched workspace's `blood/LICENSE` covers upstream Blood. Use the combined 
   head -n 1 install.raw.sh
   printf '# BloodDrop Community and Blood\n'
   awk '{print length($0) ? "# " $0 : "#"}' LICENSE
-  printf '#\n# Browser SHA-256 adapter (@noble/hashes)\n'
-  awk '{print length($0) ? "# " $0 : "#"}' notices/noble-hashes-LICENSE.txt
+  for notice in notices/{noble-hashes-LICENSE.txt,qr-LICENSE.txt,OFL-Bricolage.txt,OFL-Sansita.txt,ARTWORK.md}; do
+    printf '#\n# %s\n' "$notice"
+    awk '{print length($0) ? "# " $0 : "#"}' "$notice"
+  done
   printf '#\n'
   tail -n +2 install.raw.sh
 } > install.sh

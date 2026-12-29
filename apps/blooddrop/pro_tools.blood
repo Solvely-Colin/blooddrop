@@ -45,28 +45,6 @@ priv const PRO_TOOLS_MARKUP: str = r###"
 </dialog>
 "###
 
-priv const PRO_TOOLS_STYLE: str = r###"
-#proTools .proChoices{display:flex;align-items:center;gap:2px 10px;flex-wrap:wrap;margin:4px 0 0}
-#proTools .proChoices button{padding:8px 5px;color:var(--red);font-size:15px;gap:5px}
-#proTools .proChoices .icon{width:18px;height:18px}
-@media(hover:hover) and (pointer:fine){#proTools .proChoices button:hover{background:var(--tint)}}
-#proDialog{text-align:left}
-#proDialog label{display:block;font-weight:650;margin:12px 0 5px}
-#proDialog :is(input,textarea){min-width:0;display:block;width:100%;margin-top:5px;font:400 16px/1.45 Bricolage,'Segoe UI',system-ui,sans-serif;color:var(--ink);background:var(--paper);border:1px solid var(--rule);border-radius:11px;padding:11px}
-#proDialog textarea{resize:vertical;min-height:7em;max-height:38dvh}
-#proDialog .proName{display:flex;align-items:center;gap:7px;color:var(--muted)}
-#proDialog :is(p,strong){overflow-wrap:anywhere}
-#proDialog p{font-size:15px;margin:12px 0}
-#proStatus{color:var(--red)}
-#proPreview{display:block;max-width:100%;max-height:32dvh;object-fit:contain;margin:auto;border-radius:12px}
-#proBrowse{justify-content:space-between}
-#proList{list-style:none;padding:0;margin:18px 0 0}
-#proList li{padding:12px 0 6px;border-top:1px solid var(--rule)}
-#proList .actions{margin:5px 0 0;gap:4px}
-#proList button{font-size:14px;min-height:44px;padding:8px 12px}
-@media(max-width:820px){#proTools .proChoices{justify-content:center}}
-"###
-
 /// Local sources only. Every handoff goes through the ordinary queue review.
 priv const PRO_TOOLS: str = r###"
 if(sender){

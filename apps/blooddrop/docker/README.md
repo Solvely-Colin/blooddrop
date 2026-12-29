@@ -33,7 +33,7 @@ Run from the patched Blood workspace inside the community checkout. Its parent c
   test -s "$stage/runtime/ca-certificates.crt"
   chmod 0444 "$stage/runtime/ca-certificates.crt"
   community=${community:-..}
-  install -m 0444 "$community/LICENSE" "$community/notices/noble-hashes-LICENSE.txt" THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt "$stage/notices/"
+  install -m 0444 "$community/LICENSE" "$community/notices/"{noble-hashes-LICENSE.txt,qr-LICENSE.txt,OFL-Bricolage.txt,OFL-Sansita.txt,ARTWORK.md} THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt "$stage/notices/"
   install -m 0444 LICENSE "$stage/notices/Blood-LICENSE.txt"
   install -m 0444 "$ssl_prefix/share/doc/libssl3t64/copyright" "$stage/notices/libssl3t64.copyright"
   for pkg in libc6 zlib1g libzstd1 ca-certificates; do

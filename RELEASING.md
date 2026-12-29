@@ -1,32 +1,32 @@
 # BloodDrop Community releases
 
-The [Community workflow](.github/workflows/community.yml) checks pull requests, pushes to main and version tags. They can build and test the code but cannot create or edit a release. Only a manual run against an existing version tag can create an unpublished draft.
+The [quickstart](QUICKSTART.md) becomes `README.md` in every desktop kit. Phones and tablets use the same responsive browser app through a trusted HTTPS origin. There is no native iOS or Android package.
 
-## Before tagging
+## Platforms
 
-1. Review the tracked Community source. Keep private operations, hosted assets, test records, keys and binaries out of Git. Confirm the MIT license, dependency notices and private security channel.
-2. Follow [BUILD.md](BUILD.md). The workflow uses Ubuntu 26.04 x86-64, Clang 21, OpenSSL 3.5 and the pinned Blood 0.0.25 compiler. The compiler requires x86-64-v3. The programs are built with `BLOOD_CPU=generic`.
-3. Make sure the version reported by `./blooddrop-inbox --version` matches the intended tag without its leading `v`. Keep the numbered build instructions in sync. Require passing checks and review before tagging the intended commit on main.
+| Runner | Download | Included programs |
+| --- | --- | --- |
+| Ubuntu 26.04 x64 | `BloodDrop-Linux-x86_64.tar.gz` | Desktop server, Linux Inbox, x86-64 installer and phone page |
+| Ubuntu 26.04 ARM64 | `BloodDrop-Linux-arm64.tar.gz` | Desktop server, Linux Inbox and phone page |
+| Windows 2025 x64 | `BloodDrop-Windows-x64.zip` | Desktop server |
+| macOS 15 ARM64 | `BloodDrop-macOS-arm64.tar.gz` | Desktop server |
 
-## Prepare a draft
+All four include the same browser page and all licenses and artwork notices. Windows needs the Visual C++ x64 runtime. Linux Inbox requires compatible OpenSSL 3.5 shared libraries. On Linux ARM64 use `./blooddrop-inbox` directly. The separate `install.sh` only accepts Linux x86-64. The Linux desktop kits bundle Inbox without a Docker image. Building and distributing a container still requires the separate [Docker recipe](apps/blooddrop/docker/README.md) and runtime license review.
 
-For an approved, existing tag, run the following from the repository, replacing the example with that tag.
+## Checks and review
 
-```bash
-gh workflow run community.yml --ref v0.28.0
-```
+The [Community workflow](https://github.com/Solvely-Colin/blooddrop/blob/main/.github/workflows/community.yml) uses the pinned compiler archives for Blood 0.0.25 and checks their SHA-256 before use. The reference Linux x64 compiler requires x86-64-v3. The outputs use `BLOOD_CPU=generic`. See the matching tag's `BUILD.md` for the pinned workspace, test scope, full build and installer notices.
 
-The workflow must already exist on the default branch and on the selected tag. It checks the tag format, ancestry and version. Only the separate draft job receives release write permission. It checks the tag still points to the built commit, rejects an existing draft or published release, verifies checksums and uploads four files into a new draft. It never publishes. If a release is already being prepared by hand, continue that process instead of dispatching this workflow.
+Linux x64 builds `blooddrop.community.main` and renders `index.html` once. The other runners use that exact page. Linux runners test the full app and build the receiver. Windows and macOS test and build the native signaling package without Linux-only receiver dependencies. Each runner starts its packaged loopback server and verifies the served page bytes and content security header. These checks do not exercise physical devices or substitute for a transfer test.
 
-| File | What to check |
-| --- | --- |
-| `BloodDrop-Community-source.zip` | Complete tracked source overlay and patches, without the upstream checkout or Git history |
-| `BloodDrop-Linux-x86_64.tar.gz` | Same source and notices, matching desktop and Inbox executables, pages, installer and inner checksums |
-| `install.sh` | Self-contained Linux Inbox installer with project and hash adapter notices |
-| `SHA256SUMS` | SHA-256 values for the other three assets |
+Pull requests, main pushes and version tags cannot write releases. The intermediate browser artifact expires after one day. On main and tag builds, review the platform packages in the Actions run within five days. Extract the Actions download to find the actual kit and its outer checksum. A pull request does not upload the native kits.
 
-## Review before publication
+## Prepare a release draft
 
-Download the four draft assets into a clean directory. Run `sha256sum -c SHA256SUMS`, extract the Linux archive and repeat the check inside its folder. Verify the source ZIP against the exact tag. Run the [two-tab transfer](README.md#send-a-test-file-between-two-tabs), then test [Inbox installation and upgrades](INBOX.md#install-and-upgrade) in an isolated account. Review filenames, notices, digests and release notes. Checksums alone do not authenticate a download.
+1. Review the tracked Community overlay and confirm the [security policy](SECURITY.md), license and notices. Keep private operations, keys and binaries out of Git. Protect main and restrict version-tag creation, updates and deletion to release maintainers using GitHub repository rules. Workflow checks cannot set those permissions.
+2. Check that the Linux receiver version matches the intended tag without its leading `v`. Require all four runners to pass. Review the desktop and phone UI locally before publication.
+3. Run the workflow manually against an existing approved `vMAJOR.MINOR.PATCH` tag on main. Set `RELEASE_TAG` to the exact tag and run `gh workflow run community.yml --ref "$RELEASE_TAG"` in the repository.
 
-Keep Windows, Docker and npm packaging under separate review. The workflow has no registry or website deployment step. If a build or upload fails, inspect any partial draft before proceeding. Never replace a published tag or its files. Publish only after explicit approval.
+The workflow must exist on both the default branch and the selected tag. Only the separate manual draft job receives release write permission. It verifies the tag still points to the built commit, refuses existing drafts and releases, and compares all six file digests against their platform records. The new unpublished draft includes the four platform kits, `BloodDrop-Community-source.zip`, `install.sh` and `SHA256SUMS`. Docker and npm releases are separate.
+
+Download the seven draft assets into a clean folder. Use `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. Check the inner manifest inside each extracted kit. Compare the source ZIP to the reviewed tag. Verify the [two-tab transfer](README.md#send-a-test-file-between-two-tabs) and test Inbox installation and updates in a disposable Linux x86-64 account. Inspect any interrupted draft manually. Publish only after review and approval. The workflow does not publish, sign, deploy a site or upload to a registry.

@@ -5,15 +5,14 @@ priv const PAGE: str = r###"
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1e1c1b" media="(prefers-color-scheme:dark)">
-<meta name="theme-color" content="#fff8e9">
+<meta name="theme-color" content="#17110f">
 <meta name="referrer" content="no-referrer">
 <title>BloodDrop • Direct file transfer</title>
 <link rel="icon" href="data:,">
 <meta name="description" content="Send files and folders directly between devices. No account or cloud upload needed.">
 <meta property="og:title" content="BloodDrop · Skip the cloud.">
 <meta property="og:description" content="Send a folder straight to another device. No account or cloud upload needed.">
-<style>/*TYPEFACE*//*STYLE*//*PLANS_STYLE*/</style></head>
+<style>/*STYLE*/</style></head>
 <body><svg width="0" height="0" aria-hidden="true"><defs>
 <symbol id="up" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
 <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
@@ -28,38 +27,28 @@ priv const PAGE: str = r###"
 <symbol id="removeItem" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
 </defs></svg>
 <main id="app">
+<div class="frame">
 <header>
-<div class="brand"><svg width="30" height="36" viewBox="0 0 30 36" aria-hidden="true"><path fill="#ed331e" d="M15 0Q30 16 30 22A15 14 0 1 1 0 22Q0 16 15 0Z"/><path d="M15 11V27M9 21L15 27L21 21" fill="none" stroke="white" stroke-width="2.5"/></svg>BloodDrop</div>
+<div class="brand"><svg width="22" height="27" viewBox="0 0 30 36" aria-hidden="true"><path fill="#c32616" d="M15 0Q30 16 30 22A15 14 0 1 1 0 22Q0 16 15 0Z"/></svg>BloodDrop</div>
 <nav aria-label="Transfer direction"><button id="tabSend" aria-pressed="true"><svg class="icon"><use href="#up"/></svg>Send</button><button id="tabReceive" aria-pressed="false"><svg class="icon"><use href="#down"/></svg>Receive</button></nav>
 <div class="tools"><!--PLAN_BUTTON--><button id="install" hidden>Install</button><button id="reset" hidden>Start over</button><button id="help" aria-label="How to pair" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 0c0 2.2-3 2-3 4M12 17h.01"/></svg><span id="helpLabel">Help</span></button></div>
 </header>
 <div class="stage">
 <div class="panel" id="panel">
-<div class="art" id="art">
-<svg class="route" viewBox="0 0 520 456" aria-hidden="true">
-<path id="flight" d="M447 74C540 23 535 233 372 330S-18 417 34 293C76 196 206 151 184 85C168 39 102 83 163 111C220 137 348 154 447 74" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="7 8" stroke-linecap="round"/>
-<g fill="#ffbe21" stroke="currentColor" stroke-width="3" stroke-linejoin="round">
-<path d="M56 96q1 22 20 23-19 1-20 23-2-21-20-23 18-1 20-23Z"/>
-<path d="M482 287q3 23 21 24-18 1-21 24-1-22-21-24 19-1 21-24Z"/>
-</g>
-<g>
-<animateMotion id="fly" begin="indefinite" dur="1.45s" rotate="auto"><mpath href="#flight"/></animateMotion>
-<g id="plane" fill="#fffefa" stroke="#211e1c" stroke-linejoin="round" stroke-width="3">
-<path d="m34 0-60-22 12 20-2 25Z"/><path d="m34 0-48-2-2 25 14-17Z" fill="#ffca3a"/>
-<path d="M34 0-2 6l-14 17Z" fill="#ffe7a5"/></g>
-</g>
-</svg>
-<button id="toss" aria-label="Fly a paper plane" title="Fly a paper plane">
-<!--ILLUSTRATION-->
-</button>
-<span id="tossNote" role="status" hidden></span>
-</div>
-<div id="qrArea" hidden><div id="panelLabel">Your pairing code</div><button id="qrButton" aria-haspopup="dialog" aria-label="Enlarge pairing code"><canvas id="qr"></canvas></button><small>Enlarge QR code · Keep private</small></div>
+<div class="paint" aria-hidden="true"></div>
 <div id="panelStatus" hidden><h2 id="panelText"></h2><small id="panelDetail"></small></div>
+<div class="art" id="art">
+<div class="dev dev-a" aria-hidden="true"><div class="legs" aria-hidden="true"><i></i><i></i><span class="sa" aria-hidden="true"></span><span class="sb" aria-hidden="true"></span></div><div class="bod"><svg class="arm ar" viewBox="0 0 60 110" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="14" stroke-linecap="round"><path d="M4 10C66 14 66 78 16 92"></path></svg><svg class="arm al" viewBox="0 0 60 110" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="14" stroke-linecap="round"><path d="M4 10C66 14 66 78 16 92"></path></svg><div class="case"><svg class="face" viewBox="0 0 120 80" aria-hidden="true" fill="none" stroke="#1d1714" stroke-linecap="round" stroke-linejoin="round"><path class="mask" fill="#241a2b" stroke-width="3" d="M14 26Q38 8 60 24Q82 8 106 26Q110 58 84 60Q66 60 60 46Q54 60 36 60Q10 58 14 26Z"></path><g class="lids"><ellipse cx="43" cy="35" rx="15" ry="21" fill="#fffaf0" stroke-width="4"></ellipse><ellipse cx="77" cy="35" rx="15" ry="21" fill="#fffaf0" stroke-width="4"></ellipse><g class="pup" stroke="none"><path fill="#1d1714" d="M43 37m-8.5 0a8.5 13 0 1 0 17 0a8.5 13 0 1 0 -17 0"></path><path fill="#fff1cf" d="M44 36L54 25L55 35Z"></path><path fill="#1d1714" d="M77 37m-8.5 0a8.5 13 0 1 0 17 0a8.5 13 0 1 0 -17 0"></path><path fill="#fff1cf" d="M78 36L88 25L89 35Z"></path></g></g><g class="brow" stroke-width="5"><path d="M28 9Q38 1 50 7"></path><path d="M70 7Q82 1 92 9"></path></g><path class="m1" stroke-width="4.5" d="M44 64Q60 76 76 64"></path><path class="m2" fill="#7d1a10" stroke-width="4" d="M42 61Q60 66 78 61Q76 79 60 79Q44 79 42 61Z"></path><path class="m3" stroke-width="4.5" d="M46 72Q60 62 74 70"></path></svg><div class="scr"><svg class="mark" viewBox="0 0 24 24"><use href="#folderIcon"/></svg></div></div><span class="fr" aria-hidden="true"></span><span class="fl" aria-hidden="true"></span></div></div>
+<div class="dev dev-b" aria-hidden="true"><div class="legs" aria-hidden="true"><i></i><i></i><span class="sa" aria-hidden="true"></span><span class="sb" aria-hidden="true"></span></div><div class="bod"><svg class="arm ar" viewBox="0 0 60 110" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="14" stroke-linecap="round"><path d="M4 10C66 14 66 78 16 92"></path></svg><svg class="arm al" viewBox="0 0 60 110" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="14" stroke-linecap="round"><path d="M4 10C66 14 66 78 16 92"></path></svg><div class="case"><svg class="face" viewBox="0 0 120 80" aria-hidden="true" fill="none" stroke="#1d1714" stroke-linecap="round" stroke-linejoin="round"><path class="mask" fill="#241a2b" stroke-width="3" d="M14 26Q38 8 60 24Q82 8 106 26Q110 58 84 60Q66 60 60 46Q54 60 36 60Q10 58 14 26Z"></path><g class="lids"><ellipse cx="43" cy="35" rx="15" ry="21" fill="#fffaf0" stroke-width="4"></ellipse><ellipse cx="77" cy="35" rx="15" ry="21" fill="#fffaf0" stroke-width="4"></ellipse><g class="pup" stroke="none"><path fill="#1d1714" d="M43 37m-8.5 0a8.5 13 0 1 0 17 0a8.5 13 0 1 0 -17 0"></path><path fill="#fff1cf" d="M44 36L54 25L55 35Z"></path><path fill="#1d1714" d="M77 37m-8.5 0a8.5 13 0 1 0 17 0a8.5 13 0 1 0 -17 0"></path><path fill="#fff1cf" d="M78 36L88 25L89 35Z"></path></g></g><g class="brow" stroke-width="5"><path d="M28 9Q38 1 50 7"></path><path d="M70 7Q82 1 92 9"></path></g><path class="m1" stroke-width="4.5" d="M44 64Q60 76 76 64"></path><path class="m2" fill="#7d1a10" stroke-width="4" d="M42 61Q60 66 78 61Q76 79 60 79Q44 79 42 61Z"></path><path class="m3" stroke-width="4.5" d="M46 72Q60 62 74 70"></path></svg><div class="scr"><svg class="mark" viewBox="0 0 24 24"><use href="#down"/></svg></div></div><span class="fr" aria-hidden="true"></span><span class="fl" aria-hidden="true"></span></div></div>
+<div class="man"><button id="courierJump" aria-label="Make the courier jump" title="Make the courier jump"><span class="rig"><svg viewBox="0 0 1254 1254" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="58" stroke-linecap="round"><path class="legr" d="M710 940Q811 939 850 1032"></path></svg><span class="shoef" aria-hidden="true"></span><span class="shoer" aria-hidden="true"></span><svg viewBox="0 0 1254 1254" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="58" stroke-linecap="round"><path class="legl" d="M445 945Q378 1037 298 965"></path></svg><span class="shoel" aria-hidden="true"></span><span class="torso" aria-hidden="true"></span></span></button></div>
+<span id="courierNote" role="status" hidden></span>
+</div>
+<div id="qrArea" hidden><div class="dev holder"><div class="legs" aria-hidden="true"><i></i><i></i><span class="sa" aria-hidden="true"></span><span class="sb" aria-hidden="true"></span></div><div class="bod"><svg class="arm ar" viewBox="0 0 60 110" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="14" stroke-linecap="round"><path d="M4 10C66 14 66 78 16 92"></path></svg><svg class="arm al" viewBox="0 0 60 110" aria-hidden="true" fill="none" stroke="#1d1714" stroke-width="14" stroke-linecap="round"><path d="M4 10C66 14 66 78 16 92"></path></svg><div class="case"><svg class="face" viewBox="0 0 120 80" aria-hidden="true" fill="none" stroke="#1d1714" stroke-linecap="round" stroke-linejoin="round"><path class="mask" fill="#241a2b" stroke-width="3" d="M14 26Q38 8 60 24Q82 8 106 26Q110 58 84 60Q66 60 60 46Q54 60 36 60Q10 58 14 26Z"></path><g class="lids"><ellipse cx="43" cy="35" rx="15" ry="21" fill="#fffaf0" stroke-width="4"></ellipse><ellipse cx="77" cy="35" rx="15" ry="21" fill="#fffaf0" stroke-width="4"></ellipse><g class="pup" stroke="none"><path fill="#1d1714" d="M43 37m-8.5 0a8.5 13 0 1 0 17 0a8.5 13 0 1 0 -17 0"></path><path fill="#fff1cf" d="M44 36L54 25L55 35Z"></path><path fill="#1d1714" d="M77 37m-8.5 0a8.5 13 0 1 0 17 0a8.5 13 0 1 0 -17 0"></path><path fill="#fff1cf" d="M78 36L88 25L89 35Z"></path></g></g><g class="brow" stroke-width="5"><path d="M28 9Q38 1 50 7"></path><path d="M70 7Q82 1 92 9"></path></g><path class="m1" stroke-width="4.5" d="M44 64Q60 76 76 64"></path><path class="m2" fill="#7d1a10" stroke-width="4" d="M42 61Q60 66 78 61Q76 79 60 79Q44 79 42 61Z"></path><path class="m3" stroke-width="4.5" d="M46 72Q60 62 74 70"></path></svg><div class="scr"><div id="panelLabel">Your pairing code</div><button id="qrButton" aria-haspopup="dialog" aria-label="Enlarge pairing code"><canvas id="qr"></canvas></button><small>Enlarge QR code · Keep private</small></div></div><span class="fr" aria-hidden="true"></span><span class="fl" aria-hidden="true"></span></div></div></div>
 </div>
 <section class="details">
-<div class="intro"><h1 id="title" aria-live="polite" aria-atomic="true" tabindex="-1">Send files. <em>Skip the cloud.</em></h1>
-<p id="info">Move files and folders straight to another device on your network. No account needed.</p></div>
+<h1 id="title" aria-live="polite" aria-atomic="true" tabindex="-1">Send files. <em>Skip the cloud.</em></h1>
+<div class="paper">
+<p id="info">Send directly to a device on your network. No account needed.</p>
 <div id="dropzone">
 <input type="file" hidden id="source" multiple>
 <input type="file" hidden id="folder" multiple webkitdirectory>
@@ -124,7 +113,8 @@ priv const PAGE: str = r###"
 <details id="result" hidden><summary>Connection report</summary>
 <p id="metrics"></p><p>Local diagnostics only. No addresses or file names. Nothing is uploaded.</p>
 <button class="soft" id="report">Save report</button></details>
-</section></div>
+</div></section></div>
+</div>
 <footer><div class="row"><svg class="icon"><use href="#lock"/></svg><span id="state">End-to-end encryption</span></div><span id="foot">WebRTC · No file server</span></footer>
 <dialog id="guide" aria-labelledby="guideTitle"><h2 id="guideTitle" tabindex="-1" autofocus>How to pair</h2>
 <p>Choose Receive on one device. On the sender, choose your files, then scan or paste the receiver’s code. Send the answer back the same way.</p>
@@ -203,18 +193,15 @@ function openView(direction,manual=false,carry=null,discovery=null){
    el('guide').querySelectorAll('p')[1].textContent='Press Connect. Compare all eight digits over a trusted channel. Send only if they match. Keep invitations private and both screens open.';
  }
  // This local interaction never touches a file or starts pairing.
- let flights=0,landing;
- el('fly').addEventListener('beginEvent',()=>el('plane').classList.add('flying'));
- el('fly').addEventListener('endEvent',()=>el('plane').classList.remove('flying'));
- el('toss').onclick=()=>{
+ let landing;
+ el('courierJump').onclick=()=>{
    if(dead||!sender||phase!=='idle')return;
-   el('tossNote').textContent=++flights===1?'Air mail!':flights+' flights';
-   show('tossNote');clearTimeout(landing);
-   landing=setTimeout(()=>hide('tossNote'),1700);
+   el('courierNote').textContent='Special delivery!';
+   show('courierNote');clearTimeout(landing);
+   landing=setTimeout(()=>hide('courierNote'),1600);
    if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
-    el('fly').beginElement?.();
-    el('toss').animate?.([{transform:'rotate(0)'},{transform:'translateY(-9%) rotate(-9deg)',offset:.36},
-     {transform:'translateY(2%) rotate(2deg)',offset:.78},{transform:'rotate(0)'}],{duration:580,easing:'ease-out'});
+    el('courierJump').animate?.([{transform:'translateY(0)'},{transform:'translateY(-12%) rotate(-6deg)',offset:.42},
+     {transform:'translateY(0) scale(1.04,.95)',offset:.8},{transform:'translateY(0)'}],{duration:510,easing:'ease-out'});
    }
  };
  function warn(s){el('warning').textContent=s;el('warning').hidden=!s}
@@ -222,7 +209,7 @@ function openView(direction,manual=false,carry=null,discovery=null){
  function panel(label,detail){
    root.setAttribute('data-state',phase);
    hide('dropzone','qrArea');show('art','panelStatus');
-   el('toss').disabled=true;hide('tossNote');
+   el('courierJump').disabled=true;hide('courierNote');
    el('panelText').textContent=label;el('panelDetail').textContent=detail;
  }
  function displayFile(f){el('name').textContent=f.name;el('size').textContent=size(f.size);el('size').title=f.size.toLocaleString()+' bytes';show('file')}
@@ -1376,6 +1363,7 @@ window.addEventListener('pageshow',event=>{
  if(event.persisted&&standalone&&!restore())openView('send');
 });
 openView(standalone&&!initialCode?'send':'receive');
+/*SCENERY*/
 </script></body></html>
 "###
 

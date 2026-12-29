@@ -1,8 +1,8 @@
-# Linux Inbox 0.28.0
+# Linux Inbox 0.29.0
 
-Send from a browser to a Linux x86-64 machine. The receiver runs as an ordinary user. It writes one file at a time and verifies its size and SHA-256 before making the final name visible.
+Send from a browser to a Linux x86-64 or ARM64 machine. The receiver runs as an ordinary user. It writes one file at a time and verifies its size and SHA-256 before making the final name visible.
 
-Use [BUILD.md](BUILD.md) to create the receiver, pairing server, browser pages and optional installer. These examples start in the build output directory.
+Use [BUILD.md](https://github.com/Solvely-Colin/blooddrop/blob/main/BUILD.md) to create the receiver, pairing server, browser pages and optional installer. These examples start in the build output directory.
 
 ## Choose a mode
 
@@ -53,7 +53,7 @@ A missing or incompatible protocol marker prevents QR display. For a local-only 
 BLOOD_INBOX_SIGNAL=http://127.0.0.1:8789 BLOOD_INBOX_ADDRESS=127.0.0.1 ./blooddrop-inbox pair local
 ```
 
-Only explicit loopback HTTP with a nondefault port is accepted for local testing. A phone cannot reach the server using the phone's loopback address. HTTPS pairing uses Cloudflare STUN for address discovery. Self-hosting the companion keeps pairing messages at your chosen origin. See [network behavior](SELF-HOSTING.md#network-behavior) for the separate discovery traffic.
+Only explicit loopback HTTP with a nondefault port is accepted for local testing. A phone cannot reach the server using the phone's loopback address. HTTPS pairing uses Cloudflare STUN for address discovery. Self-hosting the companion keeps pairing messages at your chosen origin. See [network behavior](https://github.com/Solvely-Colin/blooddrop/blob/main/SELF-HOSTING.md#network-behavior) for the separate discovery traffic.
 
 ## Storage and recovery
 
@@ -85,10 +85,9 @@ Use one label per device. Labels contain 1 to 32 lowercase ASCII letters, digits
 
 ## Install and upgrade
 
-The freshly built binary runs in place. To install for one user, generate an installer from a trusted executable.
+The supplied binary runs in place on both Linux architectures. The installer is for x86-64 only. If you have the x86-64 release archive, verify the included install.sh before using it. On ARM64, use the binary directly. To create your own x86-64 installer from a trusted executable, follow the packaging steps in [BUILD.md](https://github.com/Solvely-Colin/blooddrop/blob/v0.29.0/BUILD.md#packaging-notices).
 
 ```bash
-./blooddrop-installer blooddrop-inbox > install.sh
 bash -n install.sh
 bash ./install.sh --setup
 ```
@@ -97,6 +96,6 @@ The installer includes the native executable. It checks for corruption and runs 
 
 After an interrupted update, rerun the same verified installer. It checks both the previous and incoming executable during replacement. Wait for other installs to finish if the directory is locked. Leave unexpected files and the checksum record intact and investigate before retrying. The receiver needs read and traverse permission on the directories leading to its private state and incoming folder.
 
-To upgrade, finish transfers and stop the receiver. Back up the private state securely. Build the new version in a fresh directory and regenerate the installer. Run `bash ./install.sh` as the same user and check `~/.local/bin/blooddrop-inbox --version`. A managed upgrade preserves device keys, files and partials. The installer refuses to replace an unmanaged or modified executable. Keep installation methods separate.
+To upgrade, finish transfers and stop the receiver. Back up the private state securely. On x86-64, verify the next release installer or regenerate it from a trusted build. On ARM64, extract the new kit into a fresh directory and run the new binary using your existing private directories. For managed x86-64 installations, run `bash ./install.sh` as the same user and check `~/.local/bin/blooddrop-inbox --version`. A managed upgrade preserves device keys, files and partials. The installer refuses to replace an unmanaged or modified executable. Keep installation methods separate.
 
-For immediate pairing with your own companion, use `BLOOD_INBOX_SIGNAL=https://drop.example.org bash ./install.sh --pair` in a private terminal. If the companion is unavailable, the executable remains installed. Use `~/.local/bin/blooddrop-inbox setup` for manual enrollment. See the [Docker guide](apps/blooddrop/docker/README.md) for an isolated container build.
+For immediate pairing with your own companion, use `BLOOD_INBOX_SIGNAL=https://drop.example.org bash ./install.sh --pair` in a private terminal. If the companion is unavailable, the executable remains installed. Use `~/.local/bin/blooddrop-inbox setup` for manual enrollment. See the [Docker guide](https://github.com/Solvely-Colin/blooddrop/blob/main/apps/blooddrop/docker/README.md) for an isolated container build.

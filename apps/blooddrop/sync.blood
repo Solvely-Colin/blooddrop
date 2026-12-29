@@ -5,7 +5,7 @@ namespace blooddrop
 priv const SYNC_START: str = r###"
 <button id="syncStart" aria-haspopup="dialog">
  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9a8.5 8.5 0 0 1 15-3l2 3m0-6v6h-6M20 15a8.5 8.5 0 0 1-15 3l-2-3m0 6v-6h6"/></svg>
- <span>Auto Sync<small id="syncHint">Keep a folder in sync across devices</small></span>
+ <span>Auto Sync<small id="syncHint">Send folder updates one way</small></span>
  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
 </button>
 "###
@@ -13,9 +13,9 @@ priv const SYNC_START: str = r###"
 priv const SYNC_MARKUP: str = r###"
 <dialog id="syncSetup" aria-labelledby="syncTitle">
  <div class="planHead"><h2 id="syncTitle">Auto Sync</h2><button class="quiet" id="syncClose">Close</button></div>
- <p>After you both agree, BloodDrop sends this folder, including subfolders, then watches for new files and edits. Keep both pages open. Earlier versions stay on the other device.</p>
+ <p>Choose a dedicated folder. After both devices agree, new files and edits go to the other device, including files in subfolders. Keep both pages open.</p>
  <p><strong>Automatic checks can miss edits</strong> that keep the same file size and modification time. Choose <strong>Check contents &amp; sync</strong> to read the whole folder and send changes.</p>
- <p>Use a dedicated folder without private material. Updates can use mobile data.</p>
+ <p>Leave private files out. Earlier copies stay on the other device. Updates can use mobile data.</p>
  <p id="syncPrompt" role="status"></p>
  <button class="primary" id="syncPick">Choose source folder</button>
 </dialog>
@@ -35,25 +35,6 @@ priv const SYNC_MARKUP: str = r###"
 </section>
 "###
 
-priv const SYNC_STYLE: str = r###"
-#syncStart{width:100%;margin:8px 0;padding:13px 16px;gap:14px;background:var(--ink);color:var(--paper);border-radius:14px;text-align:left}
-#syncStart span{flex:1;min-width:0;font-size:18px;font-weight:750}
-#syncStart small{display:block;margin-top:3px;color:inherit;font-size:14px;font-weight:500}
-#syncStart svg:first-child{background:#ffca3a;color:#211b18;padding:8px;border-radius:50%;width:40px;height:40px}
-#syncPanel,.syncPitch{padding:15px 16px;margin:14px 0;background:var(--tint);border-radius:14px;overflow-wrap:anywhere}
-#syncPanel strong{display:block;font-size:18px;unicode-bidi:isolate}
-#syncPanel p,#planDialog .syncPitch p{margin:6px 0;line-height:1.4}
-#syncPanel small,.syncPitch small{display:block;line-height:1.45}
-#syncPanel .actions{gap:6px;margin-top:10px}
-#syncPanel button{padding:10px;font-size:15px}
-#syncPanel .soft{background:var(--surface)}
-#syncPanel .quiet{color:var(--ink)}
-#planDialog .syncPitch h3{margin:0;font-size:22px;letter-spacing:-.02em}
-#syncPrompt:empty{display:none}
-@media(hover:hover) and (pointer:fine){#syncStart:hover svg:first-child{transform:rotate(30deg)}}
-@media(prefers-reduced-motion:no-preference){#syncStart svg:first-child{transition:transform .25s var(--ease)}}
-"###
-
 priv const SYNC_CLIENT: str = r###"
 const picker=typeof window.showDirectoryPicker==='function';
 if(!picker){
@@ -61,7 +42,7 @@ if(!picker){
 }
 el('syncStart').onclick=()=>{
  if(!sender||!toolsAllowed()||collecting||phase!=='idle'||dead)return;
- el('syncPrompt').textContent=!online?'Use hosted pairing to start Auto Sync.':
+ el('syncPrompt').textContent=!online?'Use a pairing server to start Auto Sync.':
   !picker?'To send from a folder, open BloodDrop in a desktop browser with directory access. This device can still receive changes.':'';
  el('syncPick').hidden=!online||!picker;
  el('syncSetup').showModal();

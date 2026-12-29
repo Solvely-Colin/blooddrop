@@ -12,7 +12,10 @@ priv fn inbox_document(phone: bool) -> str {
     let client = INBOX_CLIENT.replace("/*PAIR_MODE*/", if phone { "true" } else { "false" })
         .replace("/*PHONE_PAIR*/", if phone { "$PAIR_CRYPTO$PHONE_PAIR" } else { "" })
         .replace("STUN_ENDPOINT", "stun:$STUN_HOST:$STUN_PORT")
-    let page = INBOX_PAGE.replace("<!--PLANE-->", PAPER_PLANE).replace("/*INBOX_CLIENT*/", client)
+    let page = INBOX_PAGE.replace("/*TYPEFACE*/", TYPEFACE)
+        .replace("LANDSCAPE_IMAGE", LANDSCAPE)
+        .replace("<!--COURIER-->", courier())
+        .replace("/*INBOX_CLIENT*/", client)
     browser_flow(page.replace("<!--INBOX_INTRO-->", if phone { PHONE_INTRO } else { KEY_INTRO })
         .replace("<!--RESUME_PATH-->", if phone { "Keep this tab open. If the connection drops, BloodDrop tries once to reconnect. After a stop or a second interruption, run pair again, scan the newest QR in this browser and choose the original file." } else { "Select the same unchanged file and send again." })
         .replace("<!--KEY_HELP-->", if phone { "" } else { KEY_HELP })
@@ -24,50 +27,118 @@ priv const INBOX_PAGE: str = r###"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta name="theme-color" content="#fff5dc">
+<meta name="theme-color" content="#191310">
 <title>Send to server · BloodDrop</title>
 <link rel="icon" href="data:,">
 <style>
+/*TYPEFACE*/
+:root{color-scheme:light;--ink:#1d1714;--cream:#fff1cf;--paper:#f9ebc6;--lit:#fffaf0;--rule:#c9ad78;--red:#a51c0c;
+ --shown:'Sansita Swashed',Georgia,serif;--body:Bricolage,'Segoe UI',system-ui,sans-serif;
+ --gold:radial-gradient(120% 140% at 28% 0,#ffe08a,#f0b63a 50%,#c98620);
+ --press:inset 0 -5px 0 rgba(96,52,0,.3),inset 0 3px 0 rgba(255,255,255,.45);
+ --round:24px 30px 22px 32px/30px 22px 32px 24px}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;background:#fff5dc;color:#261c1a;font:17px/1.46 system-ui,sans-serif}
-main{width:min(100% - 32px,590px);margin:clamp(18px,5vh,72px) auto}
-header,footer,.row,button{display:flex;align-items:center;justify-content:space-between;gap:12px}
-header{font-weight:900;font-size:22px;letter-spacing:-.04em}
-header strong{display:flex;align-items:center;gap:8px}
-header svg{width:25px}
-small,footer{font-size:14px;letter-spacing:normal;font-weight:550;overflow-wrap:anywhere}
-section{padding:clamp(20px,5vw,36px);border-radius:28px;border:2px solid;background:#fffcf3;box-shadow:0 5px #261c1a;margin:25px 0}
-h1{font-size:clamp(33px,6vw,51px);letter-spacing:-.058em;line-height:1.04;margin:0 0 13px}
-figure{width:100px;flex:none;margin:0;transform:rotate(-5deg)}
-p{margin:0 0 21px;color:#66524b}
-label{display:block;font-weight:750;margin-top:14px}
-input,button{font:inherit;color:inherit;border:2px solid #372923;border-radius:13px;width:100%;padding:12px;background:white;margin-top:6px;min-height:50px}
-input[type=file]{padding:6px}
-input[type=checkbox]{width:20px;min-height:20px;margin:0;accent-color:#c3281c}
-.remember{display:flex;align-items:center;gap:9px;font-size:15px;font-weight:550}
-#stored{display:flex;align-items:center;justify-content:space-between;gap:12px}
-#forget{width:auto;margin:0;font-size:15px;min-height:44px;padding:8px 12px}
-input::file-selector-button{font:inherit;border:none;border-radius:8px;background:#ffd060;color:#261c1a;padding:7px 12px;font-weight:700;cursor:pointer}
-button{justify-content:center;font-weight:800;cursor:pointer}
-button:hover{filter:brightness(.95)}
-button:disabled{opacity:.6;cursor:wait}
-#send{margin-top:22px;background:#c3281c;color:white;border-color:#862012}
-:focus-visible{outline:3px solid #1375a2;outline-offset:4px}
-summary{cursor:pointer;font-weight:700}
-details{margin-top:18px;font-size:15px}
-details p{margin:8px 0 0}
-progress{width:100%;accent-color:#ba2518;height:16px}
-#status{display:block;overflow-wrap:anywhere;font-weight:700;margin-top:16px}
+body{margin:0;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;background:#191310;color:var(--ink);font:17px/1.42 var(--body);
+ padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(12px,env(safe-area-inset-left))}
+main{isolation:isolate;position:relative;display:flex;flex-direction:column;flex:1;border-radius:34px 40px 36px 42px/40px 34px 42px 36px;
+ background:#f6d198 url(data:image/webp;base64,LANDSCAPE_IMAGE) center bottom/cover no-repeat;
+ box-shadow:inset 0 0 120px rgba(68,28,12,.38),inset 0 0 26px rgba(30,10,4,.32)}
+main:before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:radial-gradient(#5832171c .85px,transparent 1px) 0 0/5px 5px;pointer-events:none}
+header,footer,.brand,.private,#stored{display:flex;align-items:center;gap:10px}
+header,footer{width:100%;max-width:1360px;margin-inline:auto;padding-inline:clamp(22px,4vw,52px);justify-content:space-between}
+header{padding-top:22px;flex-wrap:wrap}
+.brand{font:800 27px/1.15 var(--shown)}
+.brand svg{width:21px;flex:none}
+.private{font-size:15px;line-height:1.2;font-weight:700;gap:7px;padding:8px 13px;border:3px solid var(--ink);border-radius:16px 20px 15px 22px/20px 15px 22px 16px;background:var(--paper)}
+.private svg{width:16px;flex:none}
+.stage{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) clamp(390px,46vw,480px);gap:clamp(26px,4vw,65px);
+ width:100%;max-width:1210px;padding:32px clamp(26px,4vw,62px) 48px;margin:auto}
+.scene{display:grid;justify-items:center;min-width:0}
+h1{margin:0;transform:rotate(-2deg);text-align:center;letter-spacing:-.012em;line-height:1;
+ color:var(--cream);font:800 clamp(48px,6.4vw,86px)/1 var(--shown);-webkit-text-stroke:.11em var(--ink);paint-order:stroke fill;filter:drop-shadow(0 .052em 0 #7d1a10)}
+figure{position:relative;margin:clamp(18px,3vh,38px) 0 0;width:min(90%,45vh,400px);min-width:min(100%,250px)}
+figure:after{content:"";position:absolute;bottom:-3%;left:11%;width:78%;height:10%;border-radius:50%;
+ background:radial-gradient(ellipse,#54200f6b,transparent 70%);transform:rotate(2deg);z-index:-1}
+.courier{display:block;width:100%;height:auto}
+section{min-width:0;overflow-wrap:anywhere;padding:clamp(21px,3vw,32px);border-radius:var(--round);border:5px solid var(--ink);
+ background:radial-gradient(circle,#ac68192a 1.5px,transparent 2px) 0 0/11px 11px,var(--paper);
+ box-shadow:inset 0 -8px 0 #96601e33,0 18px 22px -12px #1e08028c}
+p{margin:0;text-wrap:pretty}
+#intro{font-size:clamp(17px,1.5vw,20px);line-height:1.35;padding-bottom:18px;margin-bottom:18px;border-bottom:3px dashed var(--rule)}
+label,summary{font-weight:700;display:block}
+input,button{display:block;min-width:0;width:100%;margin:6px 0 0;color:inherit;font:inherit}
+input{accent-color:var(--red)}
+input[type=password]{min-height:52px;padding:11px 14px;background:var(--lit);border:3px solid var(--ink);border-radius:14px 17px 13px 18px/17px 13px 18px 14px}
+input::placeholder{color:#695747}
+#hint,#digest{display:block;margin-top:6px;color:#493832;font-size:15px}
+.remember{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer;font-size:16px;font-weight:550}
+#remember{width:21px;height:21px;margin:0;flex:none;cursor:pointer}
+#stored{justify-content:space-between;flex-wrap:wrap}
+#credentials,#stored{margin-bottom:12px}
+button,input::file-selector-button{min-height:50px;padding:9px 16px;line-height:1.2;border:3px solid var(--ink);border-radius:var(--round);cursor:pointer;
+ font:800 18px/1.2 var(--shown);color:var(--ink);background:var(--gold);box-shadow:var(--press);touch-action:manipulation}
+#pick{font-size:16px;min-height:50px;cursor:pointer;text-overflow:ellipsis;overflow:hidden}
+input::file-selector-button{margin-right:11px}
+#forget{margin:0;width:auto;min-height:44px;padding:7px 13px;font:700 16px/1.2 var(--body)}
+#send{min-height:58px;font-size:21px;margin:20px 0 14px;color:var(--lit);border-width:4px;
+ background:radial-gradient(120% 140% at 28% 0,#e74630,#c32b1a 46%,#931608);box-shadow:inset 0 -6px 0 #48030247,inset 0 4px 0 #ffffff52}
+button:enabled:hover,#pick:enabled:hover::file-selector-button{filter:brightness(1.08)}
+button:enabled:active{transform:translateY(2px)}
+button:disabled,#send:disabled,input:disabled::file-selector-button{background:#dfcba3;color:#56483a;box-shadow:none;cursor:default}
+:focus-visible{outline:4px solid var(--lit);outline-offset:2px;box-shadow:0 0 0 9px var(--ink)}
+input:focus-visible{outline-color:var(--red);box-shadow:none}
+#send:focus-visible,#stop:focus-visible,#forget:focus-visible{box-shadow:0 0 0 9px var(--ink)}
+#status{display:block;margin:12px 0;font-weight:700}
 #status:empty{margin:0}
-#digest{display:block;margin-top:6px;font-family:monospace}
-footer{flex-wrap:wrap}
-@media(max-width:450px){figure{width:67px}header{flex-wrap:wrap}section{margin:16px 0 24px}}
+#digest,code{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+#digest{margin-bottom:14px;font-size:14px}
+progress{display:block;width:100%;height:19px;accent-color:var(--red);margin:10px 0}
+#stop{margin:14px 0}
+details{border-top:2px dashed var(--rule)}
+summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;cursor:pointer;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"";width:9px;height:9px;flex:none;border:solid var(--ink);border-width:0 3px 3px 0;transform:translate(-4px,-3px) rotate(45deg)}
+details[open] summary:after{transform:translate(-4px,3px) rotate(225deg)}
+details p{font-size:16px;margin:0 0 14px}
+footer{padding-block:12px;color:#f3dba9;font-weight:550;font-size:15px;flex-wrap:wrap}
+@media(max-width:820px){
+ .stage{display:block;max-width:560px;padding:18px 22px 32px}
+ .scene{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:20px}
+ h1{font-size:clamp(32px,8.7vw,59px);text-align:left}
+ figure{margin:0;width:34%;min-width:0}
+ header,footer{max-width:560px;padding-inline:22px}
+ .brand{font-size:23px;gap:7px}.private{font-size:14px;padding:7px 10px}
+ main{background-position:57% bottom}
+ section{padding:18px 21px 14px}
+ #intro{padding-bottom:13px;margin-bottom:13px}
+ #send{margin-top:16px}
+}
+@media(max-width:500px){
+ body{padding:max(6px,env(safe-area-inset-top)) max(6px,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(6px,env(safe-area-inset-left))}
+ header{padding-top:17px}
+ .stage{padding:12px 12px 20px}
+ .scene{margin:0 9px 16px}
+ h1{font-size:9.15vw}
+ figure{width:33%}
+ section{border-width:4px;padding:17px 16px 11px}
+ footer{padding:10px 14px;font-size:14px}
+}
+@media(max-width:360px){
+ header{gap:4px;padding-inline:14px}.brand{font-size:20px}.brand svg{width:17px}
+ .private{font-size:13px;padding:7px 8px;gap:4px}
+ .scene{margin-inline:5px}
+ section{padding-inline:13px}
+ input::file-selector-button{padding-inline:10px;font-size:16px}
+}
+@media(forced-colors:active){h1{-webkit-text-stroke:0;filter:none}:focus-visible{outline-color:Highlight}}
 </style></head>
 <body><main>
-<header><strong><svg viewBox="0 0 30 36" aria-hidden="true"><path fill="#e73820" d="M15 0Q30 16 30 22A15 14 0 1 1 0 22Q0 16 15 0Z"/><path d="M15 11V27M9 21L15 27L21 21" fill="none" stroke="white" stroke-width="2.5"/></svg>BloodDrop</strong><small>Private inbox</small></header>
-<section>
-<div class="row"><h1>Send to<br>your server.</h1><figure aria-hidden="true"><!--PLANE--></figure></div>
+<header><strong class="brand"><svg viewBox="0 0 30 36" aria-hidden="true"><path fill="#c32616" d="M15 0Q30 16 30 22A15 14 0 1 1 0 22Q0 16 15 0Z"/></svg>BloodDrop</strong>
+<span class="private"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3"/></svg>Private inbox</span></header>
+<div class="stage">
+<div class="scene"><h1>Send to<br>your server.</h1><figure aria-hidden="true"><!--COURIER--></figure></div>
+<section aria-label="Send files" aria-describedby="intro">
 <!--INBOX_INTRO-->
 <div id="stored" hidden><b>Saved device key</b><button id="forget">Forget key</button></div>
 <label id="fileLabel" for="pick">File to deliver</label>
@@ -79,8 +150,9 @@ footer{flex-wrap:wrap}
 <button id="stop" hidden>Stop &amp; keep progress</button>
 <details><summary>How do I resume?</summary><p><!--RESUME_PATH--> Both devices check the saved bytes before resuming. A different file needs a different name. The server never overwrites a completed file.</p></details>
 <!--KEY_HELP-->
-</section><footer>Direct WebRTC<span>Encrypted · No relay</span></footer>
-</main><script>
+</section></div></main>
+<footer>Direct WebRTC<span>Encrypted · No relay</span></footer>
+<script>
 'use strict';
 /*HASH_PROVIDER*/
 /*BROWSER_ENGINE*/
@@ -374,7 +446,7 @@ if(!supported){
 
 priv const KEY_INTRO: str = r###"<p id="intro">Send one file directly to <b id="host"></b>. Keep this tab open until the server verifies your copy.</p>
 <div id="credentials"><label for="key">Device key</label>
-<input type="password" id="key" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="Paste your private device key">
+<input type="password" id="key" aria-describedby="hint" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="Paste your private device key">
 <small id="hint">Use a key from this server only.</small>
 <label class="remember"><input type="checkbox" id="remember">Remember on this private device</label></div>"###
 

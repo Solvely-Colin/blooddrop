@@ -16,6 +16,23 @@ test "the self-hosted page pairs locally with sync and no operator services" {
     assert std.text.count(page, "<style>") == 1
 }
 
+test "the courier scene stays inside the pinned page and has no asset server" {
+    let page = self_hosted_page()
+    assert blooddrop.signal.page_policy(page).is_some()
+    assert std.text.count(page, "data:font/woff2;base64,") == 2
+    assert std.text.count(page, "@font-face") == 2
+    assert std.text.count(page, "data:image/webp;base64,") == 12
+    assert page.contains("id=\"courierJump\"")
+    assert page.contains("class=\"torso\"")
+    assert page.contains("prefers-reduced-motion: reduce")
+    assert page.contains("if (state === 'recovering' || state === 'partial') return 'wait'")
+    assert page.contains("if (state === 'sent' || state === 'ready') return 'done'")
+    for marker in ["Fly a paper plane", "id=\"plane\"", "/art/", "fonts.googleapis.com", "<script src=",
+        "/*SCENERY*/", "/*STYLE*/", "<!--ILLUSTRATION-->", "/*TYPEFACE*/"] {
+        assert !page.contains(marker)
+    }
+}
+
 test "only an initial admission limit suppresses a pairing close" {
     let refusal = INVITES.find("if(status===429&&i===0&&(op==='open'||op==='join'))r.created=false;")?
     assert refusal < INVITES.find("if(status&&status<500")?
