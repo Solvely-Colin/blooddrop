@@ -1,4 +1,8 @@
+[![BloodDrop — Just hand it over. A red courier runs with a folder.](https://blooddrop.app/art/blooddrop.gif)](https://blooddrop.app/)
+
 # BloodDrop Community
+
+**[Download v0.28.0](https://github.com/Solvely-Colin/blooddrop/releases/tag/v0.28.0)** · [Setup guide](https://blooddrop.app/help/) · [Watch Special Delivery](https://blooddrop.app/#film) · [About the project](https://blooddrop.app/about/)
 
 Move files directly between two browsers, or send them from a phone to a Linux inbox. You run the pairing service. The service passes temporary connection messages between devices. File bytes travel over an encrypted WebRTC data channel, and the receiver verifies the complete file with SHA-256.
 
@@ -15,6 +19,12 @@ Automatic sync compares size and modification time. If an edit preserves both, c
 | Save files directly to a Linux machine | [Inbox quickstart](#receive-on-linux) | A terminal receiver with a private destination |
 
 Both peers must be online with a direct network path. There is no file relay, offline delivery queue or cloud copy. Restrictive networks can prevent a connection.
+
+## Get started
+
+Download the [Windows x64 ZIP](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/BloodDrop-Windows-x64.zip), [Linux desktop archive](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/BloodDrop-Linux-x86_64.tar.gz) or [Linux Inbox kit with Docker](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/BloodDrop-Inbox-Linux-x86_64.zip). Verify the [checksums](https://github.com/Solvely-Colin/blooddrop/releases/download/v0.28.0/SHA256SUMS) before extracting. The releases are experimental and unsigned.
+
+On Windows, run `.\blooddrop-signal.exe index.html 8787` in the extracted desktop folder. On Linux use the command below. Then [try two tabs](#send-a-test-file-between-two-tabs). For a headless server follow the [Inbox installer instructions](https://blooddrop.app/help/#inbox).
 
 ## Build once
 
@@ -59,6 +69,10 @@ For a phone, [run an Inbox companion](INBOX.md#pair-a-phone) and set `BLOOD_INBO
 - Treat an incoming file as untrusted even after verification. Blood is pre-alpha. The native transport and its dependencies still need specialist review.
 - Community is provided as is, with no individual technical support, promised response time or guaranteed fix. Use [GitHub Issues for bugs and feature requests](CONTRIBUTING.md#report-a-bug-or-request-a-feature). Read [security reporting](SECURITY.md) before disclosing a security concern.
 - [Linux installation and upgrades](INBOX.md#install-and-upgrade) · [Docker](apps/blooddrop/docker/README.md) · [Contributing](CONTRIBUTING.md)
+
+## Support development
+
+If BloodDrop saves you time, you can [support Colin’s open-source projects on GitHub Sponsors](https://github.com/sponsors/Solvely-Colin). All features are free. A sponsorship is optional and includes no technical support or priority access.
 
 ## License
 
