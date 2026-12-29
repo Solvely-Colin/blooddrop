@@ -55,7 +55,7 @@ jobs:
           echo "$COMPILER_SHA *$COMPILER" | "${hash[@]}" -c -
           mkdir compiler
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q "$COMPILER" -d compiler
+            7z x -y -ocompiler "$COMPILER" > /dev/null
             compiler/bin/blood.exe --version
             cygpath -aw compiler/bin >> "$GITHUB_PATH"
           else
@@ -181,6 +181,7 @@ jobs:
           retention-days: 1
 
   platforms:
+    name: Build ${{ matrix.target }}
     needs: build
     strategy:
       fail-fast: false
