@@ -2,6 +2,8 @@
 
 Send from a browser to a Linux x86-64 or ARM64 machine. The receiver runs as an ordinary user. It writes one file at a time and verifies its size and SHA-256 before making the final name visible.
 
+The packaged ARM64 receiver statically links OpenSSL 3.5, zlib and zstd and runs on stock Ubuntu 24.04 ARM64 (glibc 2.39 or newer) without a system OpenSSL upgrade. The x86-64 receiver and installer keep their dynamic OpenSSL 3.5 requirement. See [Linux Inbox packaging](apps/blooddrop/inbox/packaging/README.md).
+
 Use [BUILD.md](https://github.com/Solvely-Colin/blooddrop/blob/main/BUILD.md) to create the receiver, pairing server, browser pages and optional installer. These examples start in the build output directory.
 
 ## Choose a mode

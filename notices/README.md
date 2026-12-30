@@ -8,7 +8,7 @@ and the illustrations in `apps/blooddrop/art.blood` are self-contained.
 
 The project uses the [MIT license](../LICENSE). The pinned Blood distribution contributes [its own license](LICENSE), [third-party notices](Blood-THIRD-PARTY-NOTICES.md) and [Unicode license](UNICODE-LICENSE.txt). Keep those notices when redistributing copies. The upstream notices cover the complete compiler distribution. This overlay uses only part of that tree.
 
-The browser pages are built without a CDN or runtime npm installation. The two vendored JavaScript adapters include their MIT notices. The native Linux programs dynamically link the host's OpenSSL libraries. A redistribution that bundles system libraries must also carry their applicable notices. See [the container recipe](https://github.com/Solvely-Colin/blooddrop/blob/main/apps/blooddrop/docker/README.md).
+The browser pages are built without a CDN or runtime npm installation. The two vendored JavaScript adapters include their MIT notices. The native Linux x86-64 programs dynamically link the host's OpenSSL libraries. The packaged Linux ARM64 Inbox statically links OpenSSL 3.5, zlib and zstd; its notices ship in the kit's `inbox-licenses/` with `SOURCES.txt`. A redistribution that bundles system libraries must also carry their applicable notices. See [Linux Inbox packaging](../apps/blooddrop/inbox/packaging/README.md) and [the container recipe](https://github.com/Solvely-Colin/blooddrop/blob/main/apps/blooddrop/docker/README.md).
 
 ## Embedded WebAssembly
 

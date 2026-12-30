@@ -5,7 +5,7 @@ This tree contains the application sources, new Blood packages and three patches
 ## Prerequisites
 
 - Blood 0.0.25 on PATH, Clang, Git, Bash 4+ and coreutils. The optional installer uses `flock` from util-linux.
-- A maintained OpenSSL 3.5 development installation with matching runtime libraries. The native build links `ssl` and `crypto`. See [the DTLS adapter](pkg/dtls/openssl/README.md).
+- A maintained OpenSSL 3.5 development installation with matching runtime libraries. The native build links `ssl` and `crypto`. See [the DTLS adapter](pkg/dtls/openssl/README.md). The released Ubuntu 24.04 ARM64 Inbox instead embeds static OpenSSL 3.5 from maintained distro development archives; see [Linux Inbox packaging](apps/blooddrop/inbox/packaging/README.md).
 - A current system CA bundle for HTTPS signaling. A container also needs working resolver configuration.
 - A private, writable build directory. Do not put keys or incoming media in this tree.
 
@@ -75,7 +75,7 @@ For browser-module verification, follow the [asset recipes and expected digests]
 
 ## Packaging notices
 
-The patched workspace's `blood/LICENSE` covers upstream Blood. Use the combined [project license](LICENSE) for the package and keep the entire [notices directory](notices/README.md), including the artwork terms and both font licenses. For a standalone Linux x86-64 installer, include the notices as comments before the payload. Run from the community root with a freshly built installer generator and receiver.
+The patched workspace's `blood/LICENSE` covers upstream Blood. Use the combined [project license](LICENSE) for the package and keep the entire [notices directory](notices/README.md), including the artwork terms and both font licenses. The packaged ARM64 Inbox additionally carries `inbox-licenses/` with the OpenSSL, zlib, zstd and Apache-2.0 notices and `SOURCES.txt`; see [Linux Inbox packaging](apps/blooddrop/inbox/packaging/README.md). For a standalone Linux x86-64 installer, include the notices as comments before the payload. Run from the community root with a freshly built installer generator and receiver.
 
 ```bash
 ./blooddrop-installer blooddrop-inbox > install.raw.sh

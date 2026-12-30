@@ -134,6 +134,11 @@ jobs:
           cp -R LICENSE notices SECURITY.md index.html "blooddrop-signal${EXE:-}" "$dir/"
           cp QUICKSTART.md "$dir/README.md"
           if [[ "$RUNNER_OS" == Linux ]]; then cp blooddrop-inbox inbox.html INBOX.md "$dir/"; fi
+          if [[ "$TARGET" == Linux-arm64 ]]; then
+            cp inbox-noble/blooddrop-inbox inbox-noble/inbox.html "$dir/"
+            mkdir -p "$dir/inbox-licenses"
+            cp inbox-noble/licenses/* inbox-noble/SOURCES.txt "$dir/inbox-licenses/"
+          fi
           if [[ "$TARGET" == Linux-x86_64 ]]; then cp dist/install.sh "$dir/"; fi
           cmp index.html "$dir/index.html"
           (
@@ -180,9 +185,42 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Package the ARM64 receiver on stock Ubuntu 24.04 with static OpenSSL 3.5.
+  # Other targets and the x86-64 desktop/installer build remain unchanged.
+  inbox-noble:
+    name: Package Linux ARM64 Inbox (Ubuntu 24.04)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - name: Install Inbox packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang binutils dpkg-dev ca-certificates curl git
+      - name: Build and gate the static-OpenSSL receiver
+        run: |
+          apps/blooddrop/inbox/packaging/build-linux-inbox.sh \
+            --src . --out dist-inbox --work "$RUNNER_TEMP/inbox-work"
+      - name: Smoke-test the receiver on stock Ubuntu 24.04
+        run: |
+          version=$(./dist-inbox/blooddrop-inbox --version)
+          [[ "$version" =~ ^blooddrop-inbox\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v${version#blooddrop-inbox }" ]]
+          fi
+          ./dist-inbox/blooddrop-inbox phone-page | cmp - dist-inbox/inbox.html
+          test -s dist-inbox/inbox.html
+      - name: Share the verified ARM64 Inbox with packaging
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inbox-linux-arm64
+          path: dist-inbox/
+          if-no-files-found: error
+          retention-days: 1
+
   platforms:
     name: Build ${{ matrix.target }}
-    needs: build
+    needs: [build, inbox-noble]
     strategy:
       fail-fast: false
       matrix:
@@ -215,6 +253,12 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: browser-client
+      - name: Use the Ubuntu 24.04 static-OpenSSL Inbox on Linux ARM64
+        if: matrix.target == 'Linux-arm64'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: inbox-linux-arm64
+          path: inbox-noble
       - *package
       - *save
 
