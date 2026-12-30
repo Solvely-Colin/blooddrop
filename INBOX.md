@@ -87,7 +87,7 @@ Use one label per device. Labels contain 1 to 32 lowercase ASCII letters, digits
 
 ## Install and upgrade
 
-The supplied binary runs in place on both Linux architectures. The installer is for x86-64 only. If you have the x86-64 release archive, verify the included install.sh before using it. On ARM64, use the binary directly. To create your own x86-64 installer from a trusted executable, follow the packaging steps in [BUILD.md](https://github.com/Solvely-Colin/blooddrop/blob/v0.29.0/BUILD.md#packaging-notices).
+The supplied binary runs in place on both Linux architectures. The installer is for x86-64 only. If you have the x86-64 release archive, verify the included install.sh before using it. On ARM64, use the binary directly. To create your own x86-64 installer from a trusted executable, follow the packaging steps in [BUILD.md](https://github.com/Solvely-Colin/blooddrop/blob/v0.29.1/BUILD.md#packaging-notices).
 
 ```bash
 bash -n install.sh

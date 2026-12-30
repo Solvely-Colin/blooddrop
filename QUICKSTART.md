@@ -31,6 +31,6 @@ The local address refers to the device you open it on. To use the app from anoth
 
 ## Linux Inbox
 
-Linux kits also contain the headless receiver and phone page. Read INBOX.md before pairing. For QR mode you must supply your own trusted companion origin through `BLOOD_INBOX_SIGNAL`. The public project site does not accept files or handle pairing. The installer targets Linux x86-64 only. ARM64 uses the supplied native binary directly. Inbox needs compatible OpenSSL 3.5 shared libraries.
+Linux kits also contain the headless receiver and phone page. Read INBOX.md before pairing. For QR mode you must supply your own trusted companion origin through `BLOOD_INBOX_SIGNAL`. The public project site does not accept files or handle pairing. The installer targets Linux x86-64 only. ARM64 uses the supplied native binary directly. The x86-64 Inbox needs compatible OpenSSL 3.5 shared libraries. The ARM64 Inbox includes OpenSSL and needs glibc 2.38 or later.
 
 BloodDrop is provided as is, without individual technical support. Use [Issues](https://github.com/Solvely-Colin/blooddrop/issues) for ordinary bugs. See SECURITY.md for private reporting. Never post invitations, keys or files.
