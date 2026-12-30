@@ -23,7 +23,7 @@ development packages:
 | OpenSSL development files | `3.5.10-1~deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/o/openssl/libssl-dev_3.5.10-1~deb13u1_arm64.deb` | `78094590274cd032ec94fd46946ef69d4945bc43b7a001f5e22ae9ee67f3c4fc` |
 | OpenSSL runtime/copyright | `3.5.10-1~deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/o/openssl/libssl3t64_3.5.10-1~deb13u1_arm64.deb` | `4b4eaf64e5c5eccbbd561f30620f4e37e66b32de0cde5f90c7c44f5c2a42fc56` |
 | zlib development files | `1.3.dfsg+really1.3.1-1+deb13u1` | `https://deb.debian.org/debian/pool/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb` | `b8f6740af90accda9a571ae7f3e5b0a40a83c2e9d095f4cab56b92b8ae744757` |
-| zstd development files | `1.5.7+dfsg-1+deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1+deb13u1+deb13u1_arm64.deb` | `f24bbb15be4fe7092d4c872c3b2d157c06afe8428ef15db8169a5dcd625dcdff` |
+| zstd development files | `1.5.7+dfsg-1+deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1+deb13u1_arm64.deb` | `f24bbb15be4fe7092d4c872c3b2d157c06afe8428ef15db8169a5dcd625dcdff` |
 
 Each build creates a fresh temporary directory with `mktemp -d` inside the
 `--work` parent and removes only that directory on exit. No pre-existing
