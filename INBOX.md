@@ -1,4 +1,4 @@
-# Linux Inbox 0.29.0
+# Linux Inbox 0.29.1
 
 Send from a browser to a Linux x86-64 or ARM64 machine. The receiver runs as an ordinary user. It writes one file at a time and verifies its size and SHA-256 before making the final name visible.
 

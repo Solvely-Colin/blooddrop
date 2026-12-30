@@ -1,4 +1,4 @@
-# Build BloodDrop Community 0.29.0
+# Build BloodDrop Community 0.29.1
 
 This tree contains the application sources, new Blood packages and three patches to existing upstream files. Use a clean Linux x86-64 environment for the full build.
 
@@ -57,7 +57,7 @@ cd ..
 ./blooddrop-inbox phone-page > inbox.html
 ```
 
-Check for `blooddrop-inbox 0.29.0`. For a local smoke test, run `./blooddrop-signal index.html 8787` and follow the [two-tab test](README.md#send-a-test-file-between-two-tabs). The separate command `./blooddrop-signal inbox inbox.html 8789` starts the [Inbox companion](INBOX.md#pair-a-phone). Both listeners bind to loopback.
+Check for `blooddrop-inbox 0.29.1`. For a local smoke test, run `./blooddrop-signal index.html 8787` and follow the [two-tab test](README.md#send-a-test-file-between-two-tabs). The separate command `./blooddrop-signal inbox inbox.html 8789` starts the [Inbox companion](INBOX.md#pair-a-phone). Both listeners bind to loopback.
 
 ## Optional outputs
 
