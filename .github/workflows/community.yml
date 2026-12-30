@@ -135,9 +135,17 @@ jobs:
           cp QUICKSTART.md "$dir/README.md"
           if [[ "$RUNNER_OS" == Linux ]]; then cp blooddrop-inbox inbox.html INBOX.md "$dir/"; fi
           if [[ "$TARGET" == Linux-arm64 ]]; then
-            cp inbox-noble/blooddrop-inbox inbox-noble/inbox.html "$dir/"
+            install -m 0755 inbox-noble/blooddrop-inbox "$dir/blooddrop-inbox"
+            install -m 0644 inbox-noble/inbox.html "$dir/inbox.html"
             mkdir -p "$dir/inbox-licenses"
-            cp inbox-noble/licenses/* inbox-noble/SOURCES.txt "$dir/inbox-licenses/"
+            install -m 0644 inbox-noble/licenses/* inbox-noble/SOURCES.txt "$dir/inbox-licenses/"
+            kit_version=$("$dir/blooddrop-inbox" --version)
+            [[ "$kit_version" =~ ^blooddrop-inbox\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              [[ "$GITHUB_REF_NAME" == "v${kit_version#blooddrop-inbox }" ]]
+            fi
+            "$dir/blooddrop-inbox" phone-page | cmp - "$dir/inbox.html"
+            echo "Verified packaged receiver: $kit_version"
           fi
           if [[ "$TARGET" == Linux-x86_64 ]]; then cp dist/install.sh "$dir/"; fi
           cmp index.html "$dir/index.html"

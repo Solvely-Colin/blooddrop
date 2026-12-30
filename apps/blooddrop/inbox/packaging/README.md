@@ -25,8 +25,16 @@ development packages:
 | zlib development files | `1.3.dfsg+really1.3.1-1+deb13u1` | `https://deb.debian.org/debian/pool/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb` | `b8f6740af90accda9a571ae7f3e5b0a40a83c2e9d095f4cab56b92b8ae744757` |
 | zstd development files | `1.5.7+dfsg-1` | `https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1_arm64.deb` | `05cf42de5c9fdf17f49f663b47bfe736f10fbc7080fcc3a86ac43d5d670de149` |
 
-The development packages are extracted into the private work directory; nothing
-is installed on the host. Debian's static `libcrypto.a` references zlib and zstd,
+Each build creates a fresh temporary directory with `mktemp -d` inside the
+`--work` parent and removes only that directory on exit. No pre-existing
+checkout is reused, and the script never runs `git reset`, `git clean`, or a
+wildcard `safe.directory` override: it initializes and fetches the pinned Blood
+workspace inside the fresh temporary directory. Unrelated files and directories
+in the work parent are left untouched. The checksum-verified download cache in
+`--work/cache` is preserved across builds.
+
+The development packages are extracted into the private temporary directory;
+nothing is installed on the host. Debian's static `libcrypto.a` references zlib and zstd,
 and Blood's package link inputs name only `ssl` and `crypto`. The pinned
 `pkg/dtls/openssl` package is left unchanged: the three regular archives
 (`libcrypto.a`, `libz.a`, `libzstd.a`) are merged into one `libcrypto.a` in the
@@ -75,7 +83,9 @@ DOCKER_CONTEXT=colima-bdca3d apps/blooddrop/inbox/packaging/docker-build-linux-i
 The wrapper requires an `aarch64` Docker engine, builds the Ubuntu 24.04 image
 from `Dockerfile`, mounts the source read-only and writes the same outputs to
 `--out`. The dedicated VM is only a builder; it does not modify the host
-installation or run against production state.
+installation or run against production state. Its scratch directory is created
+inside the mounted work parent and removed by the build's exit cleanup; the
+download cache in `--work/cache` remains.
 
 A rebuild from a fresh work directory produces the same binary digest as long
 as the pinned compiler, archives and source overlay are unchanged.
@@ -110,9 +120,11 @@ ld-linux-aarch64.so.1`, `max_glibc=2.38`, `openssl=OpenSSL 3.5.9 29 Sep 2026`.
 `.github/workflows/community.yml` adds an `inbox-noble` job on
 `ubuntu-24.04-arm`. It runs the packaging script, the ELF gate and a `--version`
 / `phone-page` smoke check, then uploads `inbox-linux-arm64`. The
-`Linux-arm64` platform job replaces the Inbox and phone page in its kit with
-those verified outputs and includes `inbox-licenses/` (`licenses/` and
-`SOURCES.txt`). No other release artifact, tag, draft or publish step changes;
+`Linux-arm64` platform job explicitly installs that receiver with
+`install -m 0755` into the kit (rather than relying on the downloaded file
+mode), installs the matching phone page, includes `inbox-licenses/` (`licenses/`
+and `SOURCES.txt`), and smoke-tests the installed receiver with `--version` and
+`phone-page`. No other release artifact, tag, draft or publish step changes;
 the workflow still does not publish.
 
 ## Updating the embedded OpenSSL

@@ -3,8 +3,10 @@
 #
 # The Docker engine must be aarch64 (for example the dedicated colima-bdca3d
 # local VM). Select a context with DOCKER_CONTEXT or --context. Outputs land in
-# --out (default: <repo>/build) with scratch/cache in --work (default:
-# <out>/inbox-work). The source tree is mounted read-only.
+# --out (default: <repo>/build). --work (default: <out>/inbox-work) is the
+# work parent: each run uses a fresh temporary scratch directory there and
+# removes only that directory, keeping the verified download cache. The source
+# tree is mounted read-only.
 #
 # Usage: DOCKER_CONTEXT=colima-bdca3d docker-build-linux-inbox.sh [--out DIR] [--work DIR]
 set -euo pipefail

@@ -11,7 +11,9 @@
 #   --src   Community source tree (default: repository root)
 #   --out   Output directory for blooddrop-inbox, inbox.html, licenses
 #           (default: <src>/build-linux-inbox)
-#   --work  Private scratch/cache directory (default: <out>/work)
+#   --work  Cache parent directory (default: <out>/work). Each build gets a
+#           fresh temporary directory here; only that directory is removed on
+#           exit. The checksum-verified download cache in <work>/cache is kept.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -50,7 +52,7 @@ OUT=""
 WORK=""
 
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -73,7 +75,26 @@ OUT="$(cd "$OUT" && pwd)"
 [ -z "$WORK" ] && WORK="$OUT/work"
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
-mkdir -p "$WORK/cache" "$WORK/logs" "$OUT/licenses"
+[ ! -L "$WORK/cache" ] || die "refusing symlinked cache directory: $WORK/cache"
+mkdir -p "$WORK/cache" "$OUT/licenses"
+
+# Every build uses a fresh scratch directory under the work parent. Only the
+# directory created here is ever removed on exit; pre-existing files, checkout
+# directories, and cache entries in the work parent are left untouched.
+TMP=""
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [ -n "$TMP" ] && [ -d "$TMP" ] && [ ! -L "$TMP" ]; then
+    case "$TMP" in
+      "$WORK"/inbox-build.*) rm -rf -- "$TMP" ;;
+    esac
+  fi
+  exit "$rc"
+}
+TMP="$(mktemp -d "$WORK/inbox-build.XXXXXX")" || die "cannot create scratch directory under $WORK"
+trap cleanup EXIT
+mkdir -p "$TMP/logs" "$TMP/toolchain" "$TMP/out"
 
 # --- 1. Environment checks -------------------------------------------------
 [ "$(uname -s)" = "Linux" ] || die "must run on Linux (use docker-build-linux-inbox.sh on another host)"
@@ -94,23 +115,25 @@ done
 say "host Linux $(uname -r) aarch64 glibc $host_glibc, clang $("$REAL_CLANG" --version | awk 'NR==1')"
 
 fetch() {
-  local url=$1 sha=$2 dest=$3
+  local url=$1 sha=$2 dest=$3 tmp
+  [ ! -L "$dest" ] || die "refusing symlink in cache: $dest"
   if [ -f "$dest" ] && printf '%s *%s\n' "$sha" "$dest" | sha256sum -c - >/dev/null 2>&1; then
     return 0
   fi
-  rm -f "$dest.tmp"
+  tmp="$(mktemp "$dest.tmp.XXXXXX")" || die "cannot create cache temporary next to $dest"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --proto '=https' -o "$dest.tmp" "$url"
+    curl -fsSL --retry 3 --proto '=https' -o "$tmp" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest.tmp" "$url"
+    wget -qO "$tmp" "$url"
   else
+    rm -f -- "$tmp"
     die "need curl or wget to download $url"
   fi
-  printf '%s *%s\n' "$sha" "$dest.tmp" | sha256sum -c - >/dev/null || {
-    rm -f "$dest.tmp"
+  if ! printf '%s *%s\n' "$sha" "$tmp" | sha256sum -c - >/dev/null; then
+    rm -f -- "$tmp"
     die "sha256 mismatch for $url"
-  }
-  mv "$dest.tmp" "$dest"
+  fi
+  mv -f -- "$tmp" "$dest"
 }
 
 cached_deb() {
@@ -123,10 +146,8 @@ cached_deb() {
 # --- 2. Pinned compiler and Debian development archives -------------------
 say "fetching pinned Blood $BLOOD_VERSION compiler"
 fetch "$BLOOD_COMPILER_URL" "$BLOOD_COMPILER_SHA" "$WORK/cache/blood-$BLOOD_VERSION-linux-arm64.tar.gz"
-rm -rf "$WORK/toolchain"
-mkdir -p "$WORK/toolchain"
-tar -xzf "$WORK/cache/blood-$BLOOD_VERSION-linux-arm64.tar.gz" -C "$WORK/toolchain"
-BLOOD="$WORK/toolchain/blood"
+tar -xzf "$WORK/cache/blood-$BLOOD_VERSION-linux-arm64.tar.gz" -C "$TMP/toolchain"
+BLOOD="$TMP/toolchain/blood"
 [ -x "$BLOOD" ] || die "Blood compiler missing after extraction"
 case "$("$BLOOD" --version | awk 'NR==1')" in
   "blood $BLOOD_VERSION"*) ;;
@@ -138,58 +159,51 @@ OPENSSL_RUNTIME_DEB="$(cached_deb "$OPENSSL_RUNTIME_URL" "$OPENSSL_RUNTIME_SHA")
 ZLIB_DEV_DEB="$(cached_deb "$ZLIB_DEV_URL" "$ZLIB_DEV_SHA")"
 ZSTD_DEV_DEB="$(cached_deb "$ZSTD_DEV_URL" "$ZSTD_DEV_SHA")"
 
-# --- 3. Assemble the pinned Blood workspace -------------------------------
+# --- 3. Assemble a fresh pinned Blood workspace ----------------------------
 say "assembling pinned Blood workspace at $BLOOD_BASE"
-# The work directory can be shared between container (root) and host users.
-git_ws() { git -c safe.directory='*' -C "$WORK/blood" "$@"; }
-if [ ! -d "$WORK/blood/.git" ]; then
-  rm -rf "$WORK/blood"
-  git init -q "$WORK/blood"
-fi
-git_ws config core.autocrlf false
-if [ "$(git_ws rev-parse HEAD 2>/dev/null || true)" != "$BLOOD_BASE" ]; then
-  git_ws fetch --depth=1 "$BLOOD_UPSTREAM" "$BLOOD_BASE"
-  git_ws checkout -q --detach FETCH_HEAD
-fi
-[ "$(git_ws rev-parse HEAD)" = "$BLOOD_BASE" ] || die "workspace is not at pinned $BLOOD_BASE"
-git_ws reset -q --hard "$BLOOD_BASE"
-git_ws clean -qfdx
-git_ws apply --check --whitespace=error-all \
+# Always fetch into the new scratch directory. Never inspect, reuse, reset, or
+# clean a pre-existing checkout, and never rely on safe.directory overrides.
+WS="$TMP/blood"
+git -C "$TMP" init -q "$WS"
+git -C "$WS" config core.autocrlf false
+git -C "$WS" fetch --depth=1 "$BLOOD_UPSTREAM" "$BLOOD_BASE"
+git -C "$WS" checkout -q --detach FETCH_HEAD
+[ "$(git -C "$WS" rev-parse HEAD)" = "$BLOOD_BASE" ] || die "workspace is not at pinned $BLOOD_BASE"
+git -C "$WS" apply --check --whitespace=error-all \
   "$SRC/patches/zip.patch" "$SRC/patches/workspace.patch" "$SRC/patches/packages.patch"
-git_ws apply \
+git -C "$WS" apply \
   "$SRC/patches/zip.patch" "$SRC/patches/workspace.patch" "$SRC/patches/packages.patch"
-cp -R "$SRC/apps/." "$WORK/blood/apps/"
-cp -R "$SRC/pkg/." "$WORK/blood/pkg/"
+cp -R "$SRC/apps/." "$WS/apps/"
+cp -R "$SRC/pkg/." "$WS/pkg/"
 
 # --- 4. Extract static OpenSSL 3.5 and dependency archives -----------------
 say "extracting OpenSSL $OPENSSL_UPSTREAM_VERSION static development files"
-rm -rf "$WORK/openssl-root" "$WORK/static"
-mkdir -p "$WORK/openssl-root" "$WORK/static"
+mkdir -p "$TMP/openssl-root" "$TMP/static"
 extract_deb() {
   local deb=$1 dest=$2
   mkdir -p "$dest"
   dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$dest" --exclude='./usr/share/doc/*'
 }
-extract_deb "$OPENSSL_DEV_DEB" "$WORK/openssl-root"
-extract_deb "$OPENSSL_RUNTIME_DEB" "$WORK/openssl-root"
-extract_deb "$ZLIB_DEV_DEB" "$WORK/openssl-root"
-extract_deb "$ZSTD_DEV_DEB" "$WORK/openssl-root"
+extract_deb "$OPENSSL_DEV_DEB" "$TMP/openssl-root"
+extract_deb "$OPENSSL_RUNTIME_DEB" "$TMP/openssl-root"
+extract_deb "$ZLIB_DEV_DEB" "$TMP/openssl-root"
+extract_deb "$ZSTD_DEV_DEB" "$TMP/openssl-root"
 
-libdir="$WORK/openssl-root/usr/lib/aarch64-linux-gnu"
+libdir="$TMP/openssl-root/usr/lib/aarch64-linux-gnu"
 for lib in libssl.a libcrypto.a libz.a libzstd.a; do
   [ -s "$libdir/$lib" ] || die "missing static library $lib in extracted archives"
 done
-[ -f "$WORK/openssl-root/usr/include/openssl/ssl.h" ] || die "missing OpenSSL headers"
-[ -f "$WORK/openssl-root/usr/include/aarch64-linux-gnu/openssl/opensslconf.h" ] || die "missing OpenSSL configuration header"
+[ -f "$TMP/openssl-root/usr/include/openssl/ssl.h" ] || die "missing OpenSSL headers"
+[ -f "$TMP/openssl-root/usr/include/aarch64-linux-gnu/openssl/opensslconf.h" ] || die "missing OpenSSL configuration header"
 
-cp "$libdir/libssl.a" "$WORK/static/libssl.a"
-cp "$libdir/libcrypto.a" "$WORK/static/libcrypto.openssl.a"
-cp "$libdir/libz.a" "$libdir/libzstd.a" "$WORK/static/"
+cp "$libdir/libssl.a" "$TMP/static/libssl.a"
+cp "$libdir/libcrypto.a" "$TMP/static/libcrypto.openssl.a"
+cp "$libdir/libz.a" "$libdir/libzstd.a" "$TMP/static/"
 # Blood's package link inputs are ssl and crypto only. Debian's libcrypto.a
 # expects zlib and zstd at link time, so merge all three regular archives into
 # one libcrypto.a. This preserves the pinned DTLS package without patching it.
 (
-  cd "$WORK/static"
+  cd "$TMP/static"
   ar -M <<'AR'
 CREATE libcrypto.a
 ADDLIB libcrypto.openssl.a
@@ -200,36 +214,34 @@ END
 AR
   rm -f libcrypto.openssl.a libz.a libzstd.a
 )
-[ -s "$WORK/static/libcrypto.a" ] || die "failed to merge static libcrypto.a"
+[ -s "$TMP/static/libcrypto.a" ] || die "failed to merge static libcrypto.a"
 
 # --- 5. Build the Inbox only against the static archives ------------------
-cat > "$WORK/toolchain/clang" <<EOF
+cat > "$TMP/toolchain/clang" <<EOF
 #!/usr/bin/env bash
 # Generated by build-linux-inbox.sh: expose static OpenSSL 3.5 headers and archives.
 set -euo pipefail
 exec "$REAL_CLANG" \\
-  -I"$WORK/openssl-root/usr/include" \\
-  -I"$WORK/openssl-root/usr/include/aarch64-linux-gnu" \\
-  -L"$WORK/static" "\$@"
+  -I"$TMP/openssl-root/usr/include" \\
+  -I"$TMP/openssl-root/usr/include/aarch64-linux-gnu" \\
+  -L"$TMP/static" "\$@"
 EOF
-chmod 0755 "$WORK/toolchain/clang"
+chmod 0755 "$TMP/toolchain/clang"
 
-BUILT_DIR="$WORK/out"
-mkdir -p "$BUILT_DIR"
-rm -f "$BUILT_DIR/blooddrop-inbox"
-BUILD_LOG="$WORK/logs/build.log"
+BUILT_DIR="$TMP/out"
+BUILD_LOG="$TMP/logs/build.log"
 say "loading pinned Blood workspace"
 (
-  cd "$WORK/blood"
+  cd "$WS"
   export BLOOD_CPU=generic
-  export BLOOD_CC="$WORK/toolchain/clang"
-  export BLOOD_CACHE_DIR="${INBOX_BLOOD_CACHE_DIR:-$WORK/blood-cache}"
-  if ! "$BLOOD" load --stage-only . > "$WORK/logs/load.log" 2>&1; then
-    if grep -q 'cannot replace an existing head with unchecked changes' "$WORK/logs/load.log"; then
-      "$BLOOD" load . >> "$WORK/logs/load.log" 2>&1
+  export BLOOD_CC="$TMP/toolchain/clang"
+  export BLOOD_CACHE_DIR="${INBOX_BLOOD_CACHE_DIR:-$TMP/blood-cache}"
+  if ! "$BLOOD" load --stage-only . > "$TMP/logs/load.log" 2>&1; then
+    if grep -q 'cannot replace an existing head with unchecked changes' "$TMP/logs/load.log"; then
+      "$BLOOD" load . >> "$TMP/logs/load.log" 2>&1
     else
-      tail -n 30 "$WORK/logs/load.log" >&2
-      die "blood load failed (see $WORK/logs/load.log)"
+      tail -n 30 "$TMP/logs/load.log" >&2
+      die "blood load failed (see $TMP/logs/load.log)"
     fi
   fi
   say "building blooddrop.inbox.main with static OpenSSL $OPENSSL_UPSTREAM_VERSION"
@@ -245,7 +257,7 @@ grep -q '^ok: built blooddrop.inbox.main' "$BUILD_LOG" || {
 [ -x "$BUILT_DIR/blooddrop-inbox" ] || die "Inbox binary was not produced"
 
 # --- 6. ELF regression gate and output -------------------------------------
-"$SCRIPT_DIR/check-elf.sh" "$BUILT_DIR/blooddrop-inbox" "$MAX_GLIBC" "$MACHINE" | tee "$WORK/logs/elf-gate.log"
+"$SCRIPT_DIR/check-elf.sh" "$BUILT_DIR/blooddrop-inbox" "$MAX_GLIBC" "$MACHINE" | tee "$TMP/logs/elf-gate.log"
 
 install -m 0755 "$BUILT_DIR/blooddrop-inbox" "$OUT/blooddrop-inbox"
 version="$("$OUT/blooddrop-inbox" --version)"
