@@ -20,10 +20,10 @@ development packages:
 
 | Component | Version | Archive | SHA-256 |
 | --- | --- | --- | --- |
-| OpenSSL development files | `3.5.9-1~deb13u1` | `https://deb.debian.org/debian/pool/main/o/openssl/libssl-dev_3.5.9-1~deb13u1_arm64.deb` | `465ce1c3fb062bdfda604213697a4edd2f2308c117c502351b6ab479623b8e21` |
-| OpenSSL runtime/copyright | `3.5.9-1~deb13u1` | `https://deb.debian.org/debian/pool/main/o/openssl/libssl3t64_3.5.9-1~deb13u1_arm64.deb` | `18edc2b123e8e81efcc14ea5502454b4505285aa9d3325c22315e9304acb25ca` |
+| OpenSSL development files | `3.5.10-1~deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/o/openssl/libssl-dev_3.5.10-1~deb13u1_arm64.deb` | `78094590274cd032ec94fd46946ef69d4945bc43b7a001f5e22ae9ee67f3c4fc` |
+| OpenSSL runtime/copyright | `3.5.10-1~deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/o/openssl/libssl3t64_3.5.10-1~deb13u1_arm64.deb` | `4b4eaf64e5c5eccbbd561f30620f4e37e66b32de0cde5f90c7c44f5c2a42fc56` |
 | zlib development files | `1.3.dfsg+really1.3.1-1+deb13u1` | `https://deb.debian.org/debian/pool/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb` | `b8f6740af90accda9a571ae7f3e5b0a40a83c2e9d095f4cab56b92b8ae744757` |
-| zstd development files | `1.5.7+dfsg-1` | `https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1_arm64.deb` | `05cf42de5c9fdf17f49f663b47bfe736f10fbc7080fcc3a86ac43d5d670de149` |
+| zstd development files | `1.5.7+dfsg-1+deb13u1` | `https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1+deb13u1+deb13u1_arm64.deb` | `f24bbb15be4fe7092d4c872c3b2d157c06afe8428ef15db8169a5dcd625dcdff` |
 
 Each build creates a fresh temporary directory with `mktemp -d` inside the
 `--work` parent and removes only that directory on exit. No pre-existing
@@ -113,7 +113,7 @@ It fails when any of these hold:
 The released dynamic v0.29.0 ARM64 binary fails the gate with
 `dynamic OpenSSL dependency: libssl.so.3` (its ELF also lists
 `OPENSSL_3.2.0`). The static build reports `needed=libc.so.6
-ld-linux-aarch64.so.1`, `max_glibc=2.38`, `openssl=OpenSSL 3.5.9 29 Sep 2026`.
+ld-linux-aarch64.so.1`, `max_glibc=2.38`, `openssl=OpenSSL 3.5.10 1 Dec 2026`.
 
 ## CI integration
 

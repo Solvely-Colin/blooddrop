@@ -26,23 +26,23 @@ BLOOD_UPSTREAM="https://github.com/anomalyco/blood.git"
 BLOOD_COMPILER_URL="https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-arm64.tar.gz"
 BLOOD_COMPILER_SHA="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
 
-# Debian 13 (trixie) arm64 development archives. OpenSSL 3.5.9 provides
+# Debian 13 (trixie) arm64 development archives. OpenSSL 3.5.10 provides
 # BIO_s_dgram_mem; its static libcrypto.a references zlib and zstd, so those
 # static archives are pinned from the same maintained release.
-OPENSSL_UPSTREAM_VERSION="3.5.9"
-OPENSSL_PKG_VERSION="3.5.9-1~deb13u1"
-OPENSSL_DEV_URL="https://deb.debian.org/debian/pool/main/o/openssl/libssl-dev_3.5.9-1~deb13u1_arm64.deb"
-OPENSSL_DEV_SHA="465ce1c3fb062bdfda604213697a4edd2f2308c117c502351b6ab479623b8e21"
-OPENSSL_RUNTIME_URL="https://deb.debian.org/debian/pool/main/o/openssl/libssl3t64_3.5.9-1~deb13u1_arm64.deb"
-OPENSSL_RUNTIME_SHA="18edc2b123e8e81efcc14ea5502454b4505285aa9d3325c22315e9304acb25ca"
+OPENSSL_UPSTREAM_VERSION="3.5.10"
+OPENSSL_PKG_VERSION="3.5.10-1~deb13u1"
+OPENSSL_DEV_URL="https://security.debian.org/debian-security/pool/updates/main/o/openssl/libssl-dev_3.5.10-1~deb13u1_arm64.deb"
+OPENSSL_DEV_SHA="78094590274cd032ec94fd46946ef69d4945bc43b7a001f5e22ae9ee67f3c4fc"
+OPENSSL_RUNTIME_URL="https://security.debian.org/debian-security/pool/updates/main/o/openssl/libssl3t64_3.5.10-1~deb13u1_arm64.deb"
+OPENSSL_RUNTIME_SHA="4b4eaf64e5c5eccbbd561f30620f4e37e66b32de0cde5f90c7c44f5c2a42fc56"
 
 ZLIB_PKG_VERSION="1.3.dfsg+really1.3.1-1+deb13u1"
 ZLIB_DEV_URL="https://deb.debian.org/debian/pool/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_arm64.deb"
 ZLIB_DEV_SHA="b8f6740af90accda9a571ae7f3e5b0a40a83c2e9d095f4cab56b92b8ae744757"
 
-ZSTD_PKG_VERSION="1.5.7+dfsg-1"
-ZSTD_DEV_URL="https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1_arm64.deb"
-ZSTD_DEV_SHA="05cf42de5c9fdf17f49f663b47bfe736f10fbc7080fcc3a86ac43d5d670de149"
+ZSTD_PKG_VERSION="1.5.7+dfsg-1+deb13u1"
+ZSTD_DEV_URL="https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1+deb13u1_arm64.deb"
+ZSTD_DEV_SHA="f24bbb15be4fe7092d4c872c3b2d157c06afe8428ef15db8169a5dcd625dcdff"
 
 MAX_GLIBC="2.39"
 MACHINE="AArch64"
